@@ -9267,6 +9267,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "tt-adapter-http",
  "tt-contracts",

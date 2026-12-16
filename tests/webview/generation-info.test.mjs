@@ -19,6 +19,10 @@ test('message header uses local tokens and clears metadata when changing swipes'
     expect(element.querySelector('.mes_generation_ttft').textContent).toBe('TTFT 0.8s');
     expect(element.querySelector('.mes_generation_cache').textContent).toBe('Cache hit 70%');
 
+    message.extra.prompt_cache = { input_tokens: 100000, cached_tokens: 94999 };
+    updateMessageGenerationInfo(element, message, timing.tokenRate);
+    expect(element.querySelector('.mes_generation_cache').textContent).toBe('Cache hit 94.99%');
+
     const swipe = { extra: { prompt_cache: { input_tokens: 100, cached_tokens: 0 } } };
     updateMessageGenerationInfo(element, swipe);
     expect(element.querySelector('.mes_generation_rate').textContent).toBe('');

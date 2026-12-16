@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod repositories;
 pub mod runtime_paths;
 pub mod settings;
+pub mod siwc;
 pub mod sync;
 pub mod sync_automation;
 pub mod tool_images;

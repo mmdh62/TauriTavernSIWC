@@ -2,6 +2,7 @@
 //! newline-delimited JSON yields each line. Reading stops without error once `cancel` turns `true`.
 
 use std::future::Future;
+use std::ops::ControlFlow;
 
 use reqwest::Response;
 
@@ -67,12 +68,33 @@ pub(crate) async fn consume_sse_response<F>(
 where
     F: FnMut(&[u8]) -> Result<(), DomainError>,
 {
+    consume_sse_until_complete(provider_name, response, |payload| {
+        on_event(payload)?;
+        Ok(ControlFlow::Continue(()))
+    })
+    .await
+}
+
+/// Streams SSE events until EOF or until `on_event` returns `ControlFlow::Break(())`.
+/// Returning `Break(())` drops the response immediately without waiting for server EOF.
+pub(crate) async fn consume_sse_until_complete<F>(
+    provider_name: &str,
+    response: Response,
+    mut on_event: F,
+) -> Result<(), DomainError>
+where
+    F: FnMut(&[u8]) -> Result<ControlFlow<()>, DomainError>,
+{
     let endpoint = response.url().clone();
     let mut accumulator = SseEventAccumulator::default();
-    let rest = consume_lines(response, &mut |line| {
-        accumulator.on_line(line, &mut on_event)
+    let (rest, stopped_early) = consume_lines_until(response, &mut |line| {
+        accumulator.on_line_until(line, &mut on_event)
     })
     .await?;
+
+    if stopped_early {
+        return Ok(());
+    }
 
     // An event cut off by the end of the stream is never dispatched (SSE).
     let discarded_bytes = rest.len() + accumulator.data.len();
@@ -112,9 +134,21 @@ async fn until_cancelled(
 /// Calls `on_line` for every complete line of the body and returns the bytes after the last line
 /// break.
 async fn consume_lines(
-    mut response: Response,
+    response: Response,
     on_line: &mut impl FnMut(&[u8]) -> Result<(), DomainError>,
 ) -> Result<Vec<u8>, DomainError> {
+    let (rest, _) = consume_lines_until(response, &mut |line| {
+        on_line(line)?;
+        Ok(ControlFlow::Continue(()))
+    })
+    .await?;
+    Ok(rest)
+}
+
+async fn consume_lines_until(
+    mut response: Response,
+    on_line: &mut impl FnMut(&[u8]) -> Result<ControlFlow<()>, DomainError>,
+) -> Result<(Vec<u8>, bool), DomainError> {
     let endpoint = response.url().clone();
     let mut buffer = Vec::<u8>::new();
 
@@ -124,28 +158,34 @@ async fn consume_lines(
         .map_err(|error| upstream::body_failure(error, &endpoint))?
     {
         buffer.extend_from_slice(&chunk);
-        drain_lines(&mut buffer, on_line)?;
+        if drain_lines_until(&mut buffer, on_line)?.is_break() {
+            return Ok((Vec::new(), true));
+        }
     }
 
-    Ok(buffer)
+    Ok((buffer, false))
 }
 
 /// Lines end with `\n` or `\r\n`; the line ending is not passed to `on_line`.
-fn drain_lines(
+fn drain_lines_until(
     buffer: &mut Vec<u8>,
-    on_line: &mut impl FnMut(&[u8]) -> Result<(), DomainError>,
-) -> Result<(), DomainError> {
+    on_line: &mut impl FnMut(&[u8]) -> Result<ControlFlow<()>, DomainError>,
+) -> Result<ControlFlow<()>, DomainError> {
     let mut consumed = 0_usize;
 
     while let Some(offset) = buffer[consumed..].iter().position(|byte| *byte == b'\n') {
         let end = consumed + offset;
         let line = &buffer[consumed..end];
-        on_line(line.strip_suffix(b"\r").unwrap_or(line))?;
+        let flow = on_line(line.strip_suffix(b"\r").unwrap_or(line))?;
         consumed = end + 1;
+        if flow.is_break() {
+            buffer.drain(..consumed);
+            return Ok(ControlFlow::Break(()));
+        }
     }
 
     buffer.drain(..consumed);
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 #[derive(Default)]
@@ -154,17 +194,17 @@ struct SseEventAccumulator {
 }
 
 impl SseEventAccumulator {
-    fn on_line<F: FnMut(&[u8]) -> Result<(), DomainError>>(
+    fn on_line_until<F: FnMut(&[u8]) -> Result<ControlFlow<()>, DomainError>>(
         &mut self,
         line: &[u8],
         on_event: &mut F,
-    ) -> Result<(), DomainError> {
+    ) -> Result<ControlFlow<()>, DomainError> {
         if line.is_empty() {
-            return self.dispatch(on_event);
+            return self.dispatch_until(on_event);
         }
 
         if line.first().is_some_and(|byte| *byte == b':') {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
 
         let (field, value) = split_sse_field(line);
@@ -175,15 +215,15 @@ impl SseEventAccumulator {
             self.data.extend_from_slice(value);
         }
 
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
-    fn dispatch<F: FnMut(&[u8]) -> Result<(), DomainError>>(
+    fn dispatch_until<F: FnMut(&[u8]) -> Result<ControlFlow<()>, DomainError>>(
         &mut self,
         on_event: &mut F,
-    ) -> Result<(), DomainError> {
+    ) -> Result<ControlFlow<()>, DomainError> {
         if self.data.is_empty() {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
 
         let payload = std::mem::take(&mut self.data);
@@ -216,10 +256,33 @@ mod tests {
         let mut accumulator = SseEventAccumulator::default();
         let mut on_event = |event: &[u8]| {
             events.push(event.to_vec());
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         };
-        drain_lines(buffer, &mut |line| accumulator.on_line(line, &mut on_event)).unwrap();
+        let _ = drain_lines_until(buffer, &mut |line| {
+            accumulator.on_line_until(line, &mut on_event)
+        })
+        .unwrap();
         events
+    }
+
+    #[tokio::test]
+    async fn consume_sse_until_complete_returns_immediately_without_waiting_for_eof() {
+        let (chunks, response) = delayed_body();
+        chunks.send(b"data: first\n\ndata: done\n\n").unwrap();
+        // Intentionally keep `chunks` open (no EOF) to prove early termination!
+        let mut seen = Vec::new();
+        consume_sse_until_complete("test", response, |payload| {
+            seen.push(payload.to_vec());
+            if payload == b"done" {
+                Ok(ControlFlow::Break(()))
+            } else {
+                Ok(ControlFlow::Continue(()))
+            }
+        })
+        .await
+        .expect("should finish on Break without EOF");
+        assert_eq!(seen, vec![b"first".to_vec(), b"done".to_vec()]);
+        drop(chunks);
     }
 
     /// A response whose body chunks are sent after it reaches the reader.

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from '@rstest/core';
+import { afterEach, expect, rs, test } from '@rstest/core';
 import { importFrontend } from '../helpers/frontend.mjs';
 
 const { createManagedIframeSlot } = await importFrontend('tauri/main/adapters/embedded-runtime/managed-iframe-slot.js');
@@ -77,8 +77,15 @@ test('managed iframe slot: restores revoked blob source locally and releases its
     const restoredUrl = iframe.src;
     expect(await read(restoredUrl)).toBe('<p>original source</p>');
     if (restoredUrl !== ownedUrl) await expect(fetch(ownedUrl)).rejects.toThrow();
-    slot.dispose();
-    for (const url of new Set([ownedUrl, restoredUrl])) await expect(fetch(url)).rejects.toThrow();
+    // WebKit can still serve a revoked URL after iframe navigation. Check the
+    // browser API boundary directly while letting the native revoke run.
+    const revoke = rs.spyOn(URL, 'revokeObjectURL');
+    try {
+        slot.dispose();
+        expect(revoke).toHaveBeenCalledWith(restoredUrl);
+    } finally {
+        revoke.mockRestore();
+    }
 });
 
 test('managed iframe slot: a captured replacement supersedes the parked element even if removed before recovery', () => {

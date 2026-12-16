@@ -85,8 +85,8 @@ impl PickKind {
                 "com.pkware.zip-archive",
                 "public.tar-archive",
                 "org.gnu.gnu-zip-archive",
-                "com.tauritavern.client.tar-archive",
-                "com.tauritavern.client.gzip-archive",
+                "org.tauritavernsiwc.client.tar-archive",
+                "org.tauritavernsiwc.client.gzip-archive",
             ],
         }
     }

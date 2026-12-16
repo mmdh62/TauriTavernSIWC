@@ -57,6 +57,7 @@ export function projectAgentPromptInputs(promptInputs, policy) {
     } else {
         working.worldInfoBefore = '';
         working.worldInfoAfter = '';
+        working.worldInfoSplit = null;
         for (const key of Object.keys(working.extensionPrompts)) {
             if (isWorldInfoInjection(key)) delete working.extensionPrompts[key];
         }

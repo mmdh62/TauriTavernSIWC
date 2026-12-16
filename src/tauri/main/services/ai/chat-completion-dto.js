@@ -1,6 +1,7 @@
 // @ts-check
 
 import { mustGetSillyTavernContext } from '../../adapters/st/active-chat-ref.js';
+import { createAbortError } from '../../kernel/abort-error.js';
 import { createRandomId } from '../../kernel/random-id.js';
 
 const STABLE_CHAT_ID_FIELD = '_tauritavern_stable_chat_id';
@@ -16,7 +17,16 @@ export function getChatCompletionSource(payload) {
  */
 export async function createChatCompletionDto(payload) {
     const stableChatId = await getSessionChatId(payload);
+    if (getChatCompletionSource(payload) === 'chatgpt_subscription' && STABLE_CHAT_ID_FIELD in payload
+        && payload[STABLE_CHAT_ID_FIELD] !== stableChatId) {
+        throw createAbortError('Chat changed before subscription request dispatch');
+    }
     return stableChatId === null ? payload : { ...payload, [STABLE_CHAT_ID_FIELD]: stableChatId };
+}
+
+/** @param {Record<string, unknown>} payload */
+function isQuietPayload(payload) {
+    return typeof payload.type === 'string' && payload.type.trim().toLowerCase() === 'quiet';
 }
 
 /**
@@ -28,16 +38,31 @@ async function getSessionChatId(payload) {
         case 'opencode':
             return await getCurrentStableChatId() ?? createRandomId();
         case 'fireworks':
-            return payload.type === 'quiet' ? null : getCurrentStableChatId();
+        case 'chatgpt_subscription':
+            return isQuietPayload(payload) ? null : getCurrentStableChatId({ optional: true });
         default:
             return null;
     }
 }
 
-/** @returns {Promise<string | null>} */
-async function getCurrentStableChatId() {
-    if (!mustGetSillyTavernContext().getCurrentChatId()) {
+/**
+ * @param {{ optional?: boolean }} [options]
+ * @returns {Promise<string | null>}
+ */
+async function getCurrentStableChatId({ optional = false } = {}) {
+    const context = mustGetSillyTavernContext();
+    if (!context.getCurrentChatId()) {
         return null;
+    }
+
+    if (!context.groupId && context.chatMetadata && typeof context.chatMetadata === 'object') {
+        const inMemoryIntegrity = context.chatMetadata.integrity;
+        if (typeof inMemoryIntegrity === 'string' && inMemoryIntegrity.trim().length > 0) {
+            return inMemoryIntegrity;
+        }
+        if (optional) {
+            return null;
+        }
     }
 
     const chatApi = (/** @type {Window} */ (/** @type {unknown} */ (globalThis))).__TAURITAVERN__?.api?.chat;

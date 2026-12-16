@@ -12,7 +12,7 @@ import {
 
 import { isInlineDrawerOpen } from './drawers.js';
 
-import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
+import { getCharacterCardFieldsSource, saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
 import { extension_prompt_roles } from './extension-prompts.js';
 import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext } from './extensions.js';
@@ -216,10 +216,24 @@ const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
  */
 
 /**
+ * @typedef {object} WIOrderedEntry
+ * @property {string} text - Regex-processed entry text in original activation order
+ * @property {boolean} isStatic - True when entry is unconditionally active and text-stable across turns
+ * @property {boolean} [isPerTurnVolatile] - True when entry can vary every turn and should never enter front baseline
+ */
+
+/**
+ * @typedef {object} WIStaticDynamicSplit
+ * @property {WIOrderedEntry[]} beforeEntries - Ordered before-char world info entries with static classification
+ * @property {WIOrderedEntry[]} afterEntries - Ordered after-char world info entries with static classification
+ */
+
+/**
  * @typedef {object} WIPromptResult
  * @property {string} worldInfoString - Complete world info string
  * @property {string} worldInfoBefore - World info that goes before the prompt
  * @property {string} worldInfoAfter - World info that goes after the prompt
+ * @property {WIStaticDynamicSplit} worldInfoSplit - Static vs dynamic split for before/after entries
  * @property {Array} worldInfoExamples - Array of example entries
  * @property {Array} worldInfoDepth - Array of depth entries
  * @property {Array} anBefore - Array of entries before Author's Note
@@ -231,6 +245,7 @@ const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
  * @typedef {object} WIActivated
  * @property {string} worldInfoBefore The world info before the chat.
  * @property {string} worldInfoAfter The world info after the chat.
+ * @property {WIStaticDynamicSplit} worldInfoSplit Static vs dynamic split for before/after entries.
  * @property {any[]} EMEntries The entries for examples.
  * @property {any[]} WIDepthEntries The depth entries.
  * @property {any[]} ANBeforeEntries The entries before Author's Note.
@@ -965,6 +980,7 @@ export async function getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanD
         worldInfoString,
         worldInfoBefore,
         worldInfoAfter,
+        worldInfoSplit: activatedWorldInfo.worldInfoSplit ?? createEmptyWorldInfoSplit(),
         worldInfoExamples: activatedWorldInfo.EMEntries ?? [],
         worldInfoDepth: activatedWorldInfo.WIDepthEntries ?? [],
         anBefore: activatedWorldInfo.ANBeforeEntries ?? [],
@@ -4854,6 +4870,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
     let token_budget_overflowed = false;
     let count = 0;
     let allActivatedEntries = new Map();
+    const rawContentByEntry = new WeakMap();
     let failedProbabilityChecks = new Set();
     let allActivatedText = '';
 
@@ -4871,7 +4888,7 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
     timedEffects.checkTimedEffects();
 
     if (sortedEntries.length === 0) {
-        return { worldInfoBefore: '', worldInfoAfter: '', WIDepthEntries: [], EMEntries: [], ANBeforeEntries: [], ANAfterEntries: [], outletEntries: {}, allActivatedEntries: new Set() };
+        return { worldInfoBefore: '', worldInfoAfter: '', worldInfoSplit: createEmptyWorldInfoSplit(), WIDepthEntries: [], EMEntries: [], ANBeforeEntries: [], ANAfterEntries: [], outletEntries: {}, allActivatedEntries: new Set() };
     }
 
     /** @type {number[]} Represents the delay levels for entries that are delayed until recursion */
@@ -5175,6 +5192,8 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
                 continue;
             }
 
+            // Preserve pre-expansion content so static/dynamic cache classification can inspect raw macros.
+            rawContentByEntry.set(entry, entry.content);
             // Substitute macros inline, for both this checking and also future processing
             entry.content = substituteParams(entry.content);
             const batchBaseContent = newContent;
@@ -5328,13 +5347,25 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
     // Forward-sorted list of entries for joining
     const WIBeforeEntries = [];
+    /** @type {WIOrderedEntry[]} */
+    const WIBeforeSplitEntries = [];
     const WIAfterEntries = [];
+    /** @type {WIOrderedEntry[]} */
+    const WIAfterSplitEntries = [];
     const EMEntries = [];
     const ANTopEntries = [];
     const ANBottomEntries = [];
     const WIDepthEntries = [];
     /** @type {{[key: string]: string[]}} */
     const WIOutletEntries = {};
+
+    const isGroupChat = Boolean(context?.groupId);
+    const staticEntryOptions = {
+        isGroupChat,
+        budgetOverflowed: token_budget_overflowed,
+        // Scan data already expanded the card fields. Inspect templates without evaluating again.
+        fieldTemplates: isGroupChat ? null : getCharacterCardFieldsSource(),
+    };
 
     // Appends from insertion order 999 to 1. Use unshift for this purpose
     // TODO (kingbri): Change to use WI Anchor positioning instead of separate top/bottom arrays
@@ -5347,12 +5378,27 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
             return;
         }
 
+        const entryClassifyOptions = {
+            ...staticEntryOptions,
+            content,
+            rawContent: rawContentByEntry.get(entry) ?? entry.content,
+        };
         switch (entry.position) {
             case world_info_position.before:
                 WIBeforeEntries.unshift(content);
+                WIBeforeSplitEntries.unshift({
+                    text: content,
+                    isStatic: isStaticWorldInfoEntry(entry, entryClassifyOptions),
+                    isPerTurnVolatile: isPerTurnVolatileWorldInfoEntry(entry, entryClassifyOptions),
+                });
                 break;
             case world_info_position.after:
                 WIAfterEntries.unshift(content);
+                WIAfterSplitEntries.unshift({
+                    text: content,
+                    isStatic: isStaticWorldInfoEntry(entry, entryClassifyOptions),
+                    isPerTurnVolatile: isPerTurnVolatileWorldInfoEntry(entry, entryClassifyOptions),
+                });
                 break;
             case world_info_position.EMTop:
                 EMEntries.unshift(
@@ -5402,6 +5448,10 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
 
     const worldInfoBefore = WIBeforeEntries.length ? WIBeforeEntries.join('\n') : '';
     const worldInfoAfter = WIAfterEntries.length ? WIAfterEntries.join('\n') : '';
+    const worldInfoSplit = {
+        beforeEntries: WIBeforeSplitEntries,
+        afterEntries: WIAfterSplitEntries,
+    };
 
     timedEffects.setTimedEffects(Array.from(allActivatedEntries.values()));
     buffer.resetExternalEffects();
@@ -5410,7 +5460,111 @@ async function checkWorldInfoInternal(chat, maxContext, isDryRun, globalScanData
     console.log(`[WI] ${isDryRun ? 'Hypothetically adding' : 'Adding'} ${allActivatedEntries.size} entries to prompt`, Array.from(allActivatedEntries.values()));
     console.debug(`[WI] --- DONE${isDryRun ? ' (DRY RUN)' : ''} ---`);
 
-    return { worldInfoBefore, worldInfoAfter, EMEntries, WIDepthEntries, ANBeforeEntries: ANTopEntries, ANAfterEntries: ANBottomEntries, outletEntries: WIOutletEntries, allActivatedEntries: new Set(allActivatedEntries.values()) };
+    return { worldInfoBefore, worldInfoAfter, worldInfoSplit, EMEntries, WIDepthEntries, ANBeforeEntries: ANTopEntries, ANAfterEntries: ANBottomEntries, outletEntries: WIOutletEntries, allActivatedEntries: new Set(allActivatedEntries.values()) };
+}
+
+/** @returns {WIStaticDynamicSplit} */
+function createEmptyWorldInfoSplit() {
+    return {
+        beforeEntries: [],
+        afterEntries: [],
+    };
+}
+
+// Only macros guaranteed to be turn-invariant stay eligible for the cached static prefix.
+const STATIC_SHARED_MACROS = new Set(['user', 'model', 'newline', 'trim']);
+const SINGLE_CHAR_MACRO_FIELDS = new Map([
+    ['char', null], ['persona', 'persona'], ['description', 'description'],
+    ['personality', 'personality'], ['scenario', 'scenario'],
+    ['charprompt', 'system'], ['charjailbreak', 'jailbreak'], ['charinstruction', 'jailbreak'],
+]);
+const LEGACY_CHAR_MACRO_PATTERN = /<(?:BOT|CHAR|GROUP|CHARIFNOTGROUP)>/i;
+
+/**
+ * Returns true when text contains any macro outside the known turn-invariant allowlist
+ * (or nested/unbalanced macro syntax, group-varying legacy tokens, or a referenced
+ * persona/card field whose own template contains turn-dependent macros).
+ * @param {string} text
+ * @param {boolean} isGroupChat
+ * @param {Record<string, string> | null} [fieldTemplates]
+ * @returns {boolean}
+ */
+export function hasTurnDependentMacro(text, isGroupChat, fieldTemplates = null) {
+    const source = String(text ?? '');
+    if (isGroupChat && LEGACY_CHAR_MACRO_PATTERN.test(source)) {
+        return true;
+    }
+    if (!source.includes('{{')) {
+        return false;
+    }
+    const remainder = source.replace(/\{\{([^{}]*)\}\}/g, (_match, inner) => {
+        const trimmed = String(inner ?? '').trim();
+        if (trimmed.startsWith('//')) {
+            return '';
+        }
+        const name = trimmed.split(/[:\s]/, 1)[0].toLowerCase();
+        if (STATIC_SHARED_MACROS.has(name)) {
+            return '';
+        }
+        if (!isGroupChat && SINGLE_CHAR_MACRO_FIELDS.has(name)) {
+            const field = SINGLE_CHAR_MACRO_FIELDS.get(name);
+            if (field && fieldTemplates?.[field] && hasTurnDependentMacro(fieldTemplates[field], isGroupChat)) {
+                return '{{DYNAMIC}}';
+            }
+            return '';
+        }
+        return '{{DYNAMIC}}';
+    });
+    return remainder.includes('{{');
+}
+
+/**
+ * @param {WIScanEntry} entry
+ * @returns {boolean}
+ */
+function hasCharacterFilter(entry) {
+    const filter = entry?.characterFilter;
+    if (!filter || typeof filter !== 'object') {
+        return false;
+    }
+    return (Array.isArray(filter.names) && filter.names.length > 0)
+        || (Array.isArray(filter.tags) && filter.tags.length > 0);
+}
+
+/**
+ * Returns true when an activated World Info entry is inherently volatile turn-to-turn
+ * (turn-dependent macro, probabilistic roll, cooldown/delay timer, or group-chat speaker
+ * filter) and must always stay in the tail rather than poisoning the cached front baseline.
+ * @param {WIScanEntry} entry
+ * @param {{ content?: string; rawContent?: string; isGroupChat?: boolean; fieldTemplates?: Record<string, string> | null }} [options]
+ * @returns {boolean}
+ */
+export function isPerTurnVolatileWorldInfoEntry(entry, { content = entry?.content, rawContent = content, isGroupChat = false, fieldTemplates = null } = {}) {
+    return Boolean(entry?.useProbability && Number(entry.probability ?? 100) < 100)
+        || Boolean(entry?.cooldown)
+        || Boolean(entry?.delay)
+        || (isGroupChat && hasCharacterFilter(entry))
+        || hasTurnDependentMacro(rawContent, isGroupChat, fieldTemplates)
+        || (content !== rawContent && hasTurnDependentMacro(content, isGroupChat, fieldTemplates));
+}
+
+/**
+ * Returns true when an activated World Info entry is unconditionally active and
+ * text-stable across turns (constant blue-light entry without volatility, vectorization,
+ * sticky/recursion-delay, inclusion-group, trigger-scoped, or budget-displacement variance).
+ * @param {WIScanEntry} entry
+ * @param {{ content?: string; rawContent?: string; isGroupChat?: boolean; budgetOverflowed?: boolean; fieldTemplates?: Record<string, string> | null }} [options]
+ * @returns {boolean}
+ */
+export function isStaticWorldInfoEntry(entry, { content = entry?.content, rawContent = content, isGroupChat = false, budgetOverflowed = false, fieldTemplates = null } = {}) {
+    return Boolean(entry?.constant)
+        && !entry.vectorized
+        && !entry.sticky
+        && !entry.delayUntilRecursion
+        && !String(entry.group ?? '').trim()
+        && !(Array.isArray(entry.triggers) && entry.triggers.length > 0)
+        && !(budgetOverflowed && !entry.ignoreBudget)
+        && !isPerTurnVolatileWorldInfoEntry(entry, { content, rawContent, isGroupChat, fieldTemplates });
 }
 
 /**
@@ -6166,7 +6320,10 @@ export async function moveWorldInfoEntry(sourceName, targetName, uid, { deleteOr
 
     try {
         const sourceData = await loadWorldInfo(sourceName);
-        const targetData = await loadWorldInfo(targetName);
+        if (!worldInfoCache.has(targetName)) await loadWorldInfo(targetName);
+        // Take the current working copy after the last await. UID allocation and
+        // saveWorldInfo's synchronous cache update must happen in the same turn.
+        const targetData = worldInfoCache.get(targetName);
 
         if (!sourceData || !sourceData.entries) {
             toastr.error(t`Failed to load data for source lorebook '${sourceName}'.`);
@@ -6199,19 +6356,26 @@ export async function moveWorldInfoEntry(sourceName, targetName, uid, { deleteOr
         entryToMove.displayIndex = maxDisplayIndex + 1;
 
         targetData.entries[newUid] = entryToMove;
+        const expectedCopy = JSON.stringify(entryToMove);
+        await saveWorldInfo(targetName, targetData, true);
 
-        if (deleteOriginal) {
-            delete sourceData.entries[entryUidString];
-            // Remove from originalData if it exists
-            deleteWIOriginalDataValue(sourceData, entryUidString);
-            // TODO: setWIOriginalDataValue
-            console.debug(`[WI Move] Removed entry UID ${entryUidString} from source '${sourceName}'.`);
+        // A queued flush may persist a newer edit, or an update listener may replace the book.
+        const destination = worldInfoCache.getPart(targetName, book => book.entries?.[newUid]);
+        if (JSON.stringify(destination) !== expectedCopy) {
+            throw new Error('Destination entry changed during the move. The source was left untouched.');
         }
 
-        await saveWorldInfo(targetName, targetData, true);
-        console.debug(`[WI Move] Saved target lorebook '${targetName}'.`);
-        await saveWorldInfo(sourceName, sourceData, true);
-        console.debug(`[WI Move] Saved source lorebook '${sourceName}'.`);
+        if (deleteOriginal) {
+            // The destination write may have overlapped other edits to the source book.
+            const current = worldInfoCache.get(sourceName);
+            if (JSON.stringify(current?.entries?.[entryUidString]) !== JSON.stringify(sourceData.entries[entryUidString])) {
+                toastr.warning(t`The source entry changed during the move. The destination copy was saved and the source was left untouched.`);
+                return false;
+            }
+            delete current.entries[entryUidString];
+            deleteWIOriginalDataValue(current, entryUidString);
+            await saveWorldInfo(sourceName, current, true);
+        }
 
         console.log(`[WI Move] ${entryToMove.comment} ${deleteOriginal ? 'moved' : 'copied'} successfully to '${targetName}'.`);
 

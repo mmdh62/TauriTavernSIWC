@@ -9,12 +9,14 @@ use tt_domain::errors::DomainError;
 use tt_domain::models::update::{ReleaseInfo, UpdateChannel};
 use tt_ports::repositories::update_repository::UpdateRepository;
 
-const GITHUB_API_LATEST_RELEASE: &str =
-    "https://api.github.com/repos/Darkatse/TauriTavern/releases/latest";
-const GITHUB_API_CANARY_RELEASE: &str =
-    "https://api.github.com/repos/Darkatse/TauriTavern/releases/tags/Canary";
-const GITHUB_API_CANARY_COMMIT: &str =
-    "https://api.github.com/repos/Darkatse/TauriTavern/commits/Canary";
+fn release_api(path: &str) -> Result<String, DomainError> {
+    let repo = crate::product::release_repository().ok_or_else(|| {
+        DomainError::InvalidData(
+            "TAURITAVERNSIWC_RELEASE_REPOSITORY must be configured as owner/repo to check for updates".into(),
+        )
+    })?;
+    Ok(format!("https://api.github.com/repos/{repo}/{path}"))
+}
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
@@ -81,10 +83,10 @@ impl GitHubUpdateRepository {
 impl UpdateRepository for GitHubUpdateRepository {
     async fn get_release(&self, channel: UpdateChannel) -> Result<ReleaseInfo, DomainError> {
         let response: GitHubRelease = self
-            .get_json(match channel {
-                UpdateChannel::Stable => GITHUB_API_LATEST_RELEASE,
-                UpdateChannel::Canary => GITHUB_API_CANARY_RELEASE,
-            })
+            .get_json(&release_api(match channel {
+                UpdateChannel::Stable => "releases/latest",
+                UpdateChannel::Canary => "releases/tags/Canary",
+            })?)
             .await?;
 
         match channel {
@@ -105,7 +107,7 @@ impl UpdateRepository for GitHubUpdateRepository {
             (channel == UpdateChannel::Stable).then(|| parse_version_from_tag(&response.tag_name));
         let source_revision = if channel == UpdateChannel::Canary {
             Some(
-                self.get_json::<GitHubCommit>(GITHUB_API_CANARY_COMMIT)
+                self.get_json::<GitHubCommit>(&release_api("commits/Canary")?)
                     .await?
                     .sha,
             )

@@ -93,6 +93,7 @@ function createDevApi({ safeInvoke }) {
         backendLogs,
         async exportBundle() {
             const result = await safeInvoke('devlog_export_bundle', {
+                locale: document.documentElement.lang,
                 frontend_entries: getFrontendLogEntries(),
             });
             return result.delivered;

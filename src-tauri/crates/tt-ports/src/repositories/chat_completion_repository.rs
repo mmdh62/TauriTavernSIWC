@@ -17,7 +17,7 @@ pub enum AnthropicBetaHeaderMode {
     ClaudeDefaults,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ChatCompletionApiConfig {
     pub base_url: String,
     /// The endpoint came from custom_url or reverse_proxy and must use the
@@ -39,6 +39,63 @@ pub struct ChatCompletionApiConfig {
     /// streaming chunk JSON. Empty / missing chunks are silently dropped so
     /// terminal sentinel events don't surface as blank deltas.
     pub aws_bedrock_custom_stream_path: Option<String>,
+}
+
+impl std::fmt::Debug for ChatCompletionApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn redact_headers(headers: &HashMap<String, String>) -> HashMap<&str, &str> {
+            const SENSITIVE: [&str; 6] = ["auth", "cookie", "key", "password", "secret", "token"];
+            headers
+                .iter()
+                .map(|(k, v)| {
+                    let lower = k.to_ascii_lowercase();
+                    let redacted = SENSITIVE.iter().any(|part| lower.contains(part));
+                    (k.as_str(), if redacted { "[REDACTED]" } else { v.as_str() })
+                })
+                .collect()
+        }
+
+        f.debug_struct("ChatCompletionApiConfig")
+            .field("base_url", &self.base_url)
+            .field("user_configured_endpoint", &self.user_configured_endpoint)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "authorization_header",
+                &self.authorization_header.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "vertexai_service_account_json",
+                &self
+                    .vertexai_service_account_json
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("extra_headers", &redact_headers(&self.extra_headers))
+            .field(
+                "additional_headers",
+                &redact_headers(&self.additional_headers),
+            )
+            .field(
+                "anthropic_beta_header_mode",
+                &self.anthropic_beta_header_mode,
+            )
+            .field(
+                "aws_bedrock_custom_response_path",
+                &self.aws_bedrock_custom_response_path,
+            )
+            .field(
+                "aws_bedrock_custom_stream_path",
+                &self.aws_bedrock_custom_stream_path,
+            )
+            .finish()
+    }
 }
 
 pub const CHAT_COMPLETION_PROVIDER_STATE_FIELD: &str = "_tauritavern_provider_state";

@@ -222,3 +222,97 @@ test('performance HUD keeps world info byte commits intact', async () => {
     expect(response.status).toBe(200);
     expect(saved).toBe(body);
 });
+
+test('cold and concurrent lorebook readers are isolated and a failed move preserves the source', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    let writes = 0;
+    window.fetch = async (url, options) => {
+        if (url === '/api/settings/get') return window.Response.json({ world_names: ['From', 'To'] });
+        const { name } = JSON.parse(options.body);
+        if (url === '/api/worldinfo/get') {
+            return window.Response.json({ entries: name === 'To' ? {} : { 0: { uid: 0, content: 'Keep' } } });
+        }
+        if (url === '/api/worldinfo/edit' && name === 'To') {
+            writes++;
+            return new window.Response('No space', { status: 500 });
+        }
+        throw new Error('Unexpected write or read: ' + url);
+    };
+    await wi.updateWorldInfoList();
+    const [first, second] = await Promise.all([wi.loadWorldInfo('Book'), wi.loadWorldInfo('Book')]);
+    first.entries[0].content = 'Edited';
+    expect(second.entries[0].content).toBe('Keep');
+    expect((await wi.loadWorldInfo('Book')).entries[0].content).toBe('Keep');
+    expect(await wi.moveWorldInfoEntry('From', 'To', 0)).toBe(false);
+    expect(writes).toBe(1);
+    expect((await wi.loadWorldInfo('From')).entries[0].content).toBe('Keep');
+});
+
+test('moving an entry preserves concurrent edits and retains a changed original', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    let edit = 'New 1';
+    let saved;
+    window.fetch = async (url, options) => {
+        if (url === '/api/settings/get') return window.Response.json({ world_names: ['From', 'To'] });
+        const { name, data } = JSON.parse(options.body);
+        if (url === '/api/worldinfo/get') {
+            return window.Response.json({ entries: name === 'To' ? {} : { 0: { uid: 0 }, 1: { uid: 1 } } });
+        }
+        if (url === '/api/worldinfo/edit') {
+            if (name === 'To') {
+                const current = await wi.loadWorldInfo('From');
+                current.entries[1].content = edit;
+                await wi.saveWorldInfo('From', current);
+            } else {
+                saved = data;
+            }
+            return window.Response.json({});
+        }
+        throw new Error('Unexpected request ' + url);
+    };
+    await wi.updateWorldInfoList();
+    expect(await wi.moveWorldInfoEntry('From', 'To', 0)).toBe(true);
+    expect(saved.entries).toEqual({ 1: { uid: 1, content: 'New 1' } });
+    edit = 'Changed again';
+    expect(await wi.moveWorldInfoEntry('From', 'To', 1)).toBe(false);
+    await wi.flushWorldInfoSaves();
+    expect(saved.entries[1].content).toBe('Changed again');
+});
+
+test('concurrent moves into one cold destination persist both entries before removing their sources', async () => {
+    const { window, load, startHost, close } = await createFrontend();
+    onTestFinished(close);
+    await startHost();
+    await load('script.js');
+    const wi = await load('scripts/world-info.js');
+    const books = {
+        A: { entries: { 0: { uid: 0, content: 'A' } } },
+        B: { entries: { 0: { uid: 0, content: 'B' } } },
+        To: { entries: {} },
+    };
+    window.fetch = async (url, options) => {
+        if (url === '/api/settings/get') return window.Response.json({ world_names: Object.keys(books) });
+        const { name, data } = JSON.parse(options.body);
+        if (url === '/api/worldinfo/get') return window.Response.json(books[name]);
+        if (url === '/api/worldinfo/edit') {
+            if (name !== 'To') expect(Object.values(books.To.entries).map(entry => entry.content)).toContain(name);
+            books[name] = data;
+            return window.Response.json({});
+        }
+        throw new Error('Unexpected request ' + url);
+    };
+    await wi.updateWorldInfoList();
+    const results = await Promise.all(['A', 'B'].map(name => wi.moveWorldInfoEntry(name, 'To', 0)));
+    expect(results).toEqual([true, true]);
+    expect(Object.values(books.To.entries).map(entry => entry.content).sort()).toEqual(['A', 'B']);
+    expect(books.A.entries).toEqual({});
+    expect(books.B.entries).toEqual({});
+});

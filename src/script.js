@@ -207,6 +207,8 @@ import {
     setOpenAIMessages,
     setupChatCompletionPromptManager,
     prepareOpenAIMessages,
+    assertSubscriptionChat,
+    beginWorldInfoBaselineTurn,
     sendOpenAIRequest,
     loadOpenAISettings,
     oai_settings,
@@ -5214,6 +5216,7 @@ function hideMessageBeforeRemoval(messageId) {
  */
 
 const generationIdleGate = createGenerationIdleGate();
+const WORLD_INFO_TURN = Symbol('worldInfoTurn');
 const LEGACY_MCP_GENERATION_CONTEXT = Symbol('legacyMcpGenerationContext');
 let generationInFlightCount = 0;
 let generationHistoryLocator = null;
@@ -5327,7 +5330,7 @@ async function prepareLegacyMcpGenerationContext(dryRun) {
     }
 }
 
-async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, agentContextPolicy = null, agentSystemPrompt = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null } = {}, dryRun = false) {
+async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, agentMode = false, agentProfileId = null, agentContextPolicy = null, agentSystemPrompt = null, quietToolRequest = null, [LEGACY_MCP_GENERATION_CONTEXT]: inheritedLegacyMcpContext = null, [WORLD_INFO_TURN]: inheritedTurn } = {}, dryRun = false) {
     console.log('Generate entered');
     setGenerationProgress(0);
     generation_started = new Date();
@@ -5344,6 +5347,9 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
     if (!(abortController && signal)) {
         abortController = new AbortController();
     }
+
+    const generationSignal = abortController.signal;
+    const baselineTurn = inheritedTurn === undefined && main_api === 'openai' ? beginWorldInfoBaselineTurn(type, depth) : inheritedTurn;
 
     // OpenAI doesn't need instruct mode. Use OAI main prompt instead.
     const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
@@ -5722,7 +5728,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         setExtensionPrompt(inject_ids.QUIET_PROMPT, '', extension_prompt_types.IN_PROMPT, 0, true);
     }
     const {
-        worldInfoString, worldInfoBefore, worldInfoAfter, worldInfoExamples,
+        worldInfoString, worldInfoBefore, worldInfoAfter, worldInfoSplit, worldInfoExamples,
         worldInfoDepth, outletEntries, worldInfoActivation,
     } = worldInfo;
     let exampleBlocks = { before: [], character: mesExamplesArray, after: [] };
@@ -6402,6 +6408,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 scenario: scenario,
                 worldInfoBefore,
                 worldInfoAfter,
+                worldInfoSplit,
                 extensionPrompts: extensionPromptSnapshot,
                 bias: promptBias,
                 type: type,
@@ -6433,6 +6440,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
             }
             const [prompt, counts, toolData, assembly] = await prepareOpenAIMessages({
                 ...workingInputs,
+                baselineTurn,
                 allowToolCalls: canAdvertiseToolCalls,
                 agentMode,
                 agentSystemPrompt: resolvedAgentSystemPrompt,
@@ -6488,13 +6496,16 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     if (agentMode) {
         try {
-            return await startAgentRunFromGeneratedPrompt({
+            const result = await startAgentRunFromGeneratedPrompt({
+                baselineTurn,
                 type,
                 generateData: generate_data,
                 jsonSchema,
                 profileId: agentProfileId,
                 agentContextPolicy: resolvedAgentContextPolicy,
             });
+            if (result?.terminalEvent?.type === 'run_completed') baselineTurn?.commit();
+            return result;
         } finally {
             unblockGeneration(type);
         }
@@ -6560,7 +6571,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 streamingProcessor.firstMessageText = '';
             }
 
-            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound });
+            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound, baselineTurn });
 
             hideSwipeButtons();
             let getMessage = await streamingProcessor.generate();
@@ -6620,12 +6631,14 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                         unblockGeneration(type);
                         return;
                     }
-                    return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth, [LEGACY_MCP_GENERATION_CONTEXT]: legacyMcpContext }, dryRun);
+                    return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth, [LEGACY_MCP_GENERATION_CONTEXT]: legacyMcpContext, [WORLD_INFO_TURN]: baselineTurn }, dryRun);
                 }
             }
 
             if (isStreamFinished) {
+                const streamSignal = streamingProcessor.abortController.signal;
                 await streamingProcessor.onFinishStreaming(streamingProcessor.messageId, getMessage);
+                if (!streamSignal.aborted && !generationSignal.aborted) baselineTurn?.commit();
                 streamingProcessor = null;
                 triggerAutoContinue(messageChunk, isImpersonate);
                 return Object.defineProperties(new String(getMessage), {
@@ -6634,7 +6647,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                 });
             }
         } else {
-            return await sendGenerationRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound });
+            return await sendGenerationRequest(type, generate_data, { jsonSchema, allowToolCalls: canAdvertiseToolCalls, legacyMcpToolRound, baselineTurn });
         }
     }
 
@@ -6673,10 +6686,12 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
         if (jsonSchema) {
             unblockGeneration(type);
-            return extractJsonFromData(data, {
+            const result = extractJsonFromData(data, {
                 ...data.requestContext,
                 returnInvalidJson: jsonSchema.returnInvalid ?? false,
             });
+            if (!generationSignal.aborted) baselineTurn?.commit();
+            return result;
         }
 
         //const getData = await response.json();
@@ -6780,7 +6795,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
                     unblockGeneration(type);
                     return;
                 }
-                return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth, [LEGACY_MCP_GENERATION_CONTEXT]: legacyMcpContext }, dryRun);
+                return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth, [LEGACY_MCP_GENERATION_CONTEXT]: legacyMcpContext, [WORLD_INFO_TURN]: baselineTurn }, dryRun);
             }
         }
 
@@ -6798,6 +6813,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
         await saveChatConditional(isImpersonate
             ? CHAT_COMMIT_REASON.MUTATION
             : CHAT_COMMIT_REASON.GENERATION_CHECKPOINT);
+        if (!generationSignal.aborted) baselineTurn?.commit();
         unblockGeneration(type);
         streamingProcessor = null;
 
@@ -6828,7 +6844,7 @@ async function GenerateInternal(type, { automatic_trigger, force_name2, quiet_pr
 }
 //MARK: Generate() ends
 
-async function startAgentRunFromGeneratedPrompt({ type, generateData, jsonSchema, profileId, agentContextPolicy }) {
+async function startAgentRunFromGeneratedPrompt({ baselineTurn, type, generateData, jsonSchema, profileId, agentContextPolicy }) {
     if (main_api !== 'openai') {
         throw new Error('agent.chat_completion_required: Agent Mode currently requires the OpenAI/chat-completion path');
     }
@@ -6868,7 +6884,7 @@ async function startAgentRunFromGeneratedPrompt({ type, generateData, jsonSchema
             contextPolicy: agentContextPolicy,
         };
     } else if (promptAssembly.mode === 'frontendPromptAssembly') {
-        const assembled = await buildPromptAssemblyPayload(promptAssembly.request);
+        const assembled = await buildPromptAssemblyPayload(promptAssembly.request, baselineTurn);
         payload = assembled.payload;
         snapshotInputs = assembled.snapshotInputs;
         runFrozenRunInputSnapshot = assembled.frozenRunInputSnapshot;
@@ -6884,6 +6900,7 @@ async function startAgentRunFromGeneratedPrompt({ type, generateData, jsonSchema
 
     // Extensions finish editing the provider payload before it becomes canonical Agent input.
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, payload);
+    assertSubscriptionChat(payload, baselineTurn);
     const promptSnapshot = createAgentPromptSnapshot(payload, snapshotInputs);
 
     return startAndWaitForAgentRun({
@@ -7599,6 +7616,7 @@ function syncLastInContextMessageMarker() {
  * @typedef {object} AdditionalRequestOptions
  * @property {JsonSchema} [jsonSchema]
  * @property {boolean} [allowToolCalls]
+ * @property {ReturnType<typeof beginWorldInfoBaselineTurn>} [baselineTurn] Chat captured for this generation.
  * @property {object|null} [legacyMcpToolRound] Private MCP tools for this Legacy generation round.
  */
 
@@ -7848,6 +7866,7 @@ export function extractJsonFromData(data, { mainApi = null, chatCompletionSource
                 case chat_completion_sources.POLLINATIONS:
                 case chat_completion_sources.AIMLAPI:
                 case chat_completion_sources.OPENAI:
+                case chat_completion_sources.CHATGPT_SUBSCRIPTION:
                 case chat_completion_sources.OPENROUTER:
                 case chat_completion_sources.MISTRALAI:
                 case chat_completion_sources.CUSTOM:

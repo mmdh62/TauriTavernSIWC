@@ -37,7 +37,7 @@ export async function loadWorldInfo(name) {
     name = String(name ?? '');
     if (name === '') return;
     if (worldInfoCache.has(name)) return worldInfoCache.get(name);
-    if (reads.has(name)) return reads.get(name);
+    if (reads.has(name)) return structuredClone(await reads.get(name));
 
     const pending = (async () => {
         const response = await fetch('/api/worldinfo/get', {
@@ -53,7 +53,7 @@ export async function loadWorldInfo(name) {
     })();
     reads.set(name, pending);
     try {
-        return await pending;
+        return structuredClone(await pending);
     } finally {
         if (reads.get(name) === pending) reads.delete(name);
     }

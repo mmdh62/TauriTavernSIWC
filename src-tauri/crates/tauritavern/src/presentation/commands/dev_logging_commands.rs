@@ -119,11 +119,40 @@ pub async fn devlog_get_llm_api_log_raw(
 
 #[tauri::command]
 pub async fn devlog_export_bundle(
+    locale: Option<String>,
     window: WebviewWindow,
     frontend_entries: Vec<FrontendLogEntrySnapshotDto>,
     observability: State<'_, Arc<DevObservabilityHub>>,
 ) -> Result<DeliveryResult, CommandError> {
     log_command("devlog_export_bundle");
+    let (warning, confirm, cancel) = match locale.as_deref().unwrap_or("").split('-').next() {
+        Some("zh") => (
+            "导出的诊断包可能包含完整对话、角色卡、附件信息和个人设置。分享前请解压检查并删除敏感内容。是否继续？",
+            "导出",
+            "取消",
+        ),
+        _ => (
+            "Diagnostics may include full chats, character cards, attachment details and personal settings. Inspect and redact the archive before sharing. Export?",
+            "Export",
+            "Cancel",
+        ),
+    };
+    let copy = super::access_consent::ConsentCopy {
+        title: "TauriTavernSIWC",
+        subject_label: "",
+        warning,
+        http_warning: None,
+        confirm,
+        cancel,
+    };
+    if !super::access_consent::ask(&window, None, &copy)
+        .await
+        .map_err(super::helpers::map_command_error("Diagnostics"))?
+    {
+        return Err(super::helpers::map_command_error("Diagnostics")(
+            tt_domain::errors::DomainError::Cancelled("Export cancelled".into()),
+        ));
+    }
 
     let output_path = observability
         .export_bundle(

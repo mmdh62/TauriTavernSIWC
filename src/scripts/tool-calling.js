@@ -268,6 +268,7 @@ export class ToolManager {
         const source = settings.chat_completion_source;
         const openAiSources = [
             chat_completion_sources.OPENAI,
+            chat_completion_sources.CHATGPT_SUBSCRIPTION,
             chat_completion_sources.AZURE_OPENAI,
             chat_completion_sources.OPENROUTER,
         ];
@@ -694,6 +695,7 @@ export class ToolManager {
 
         const supportedSources = [
             chat_completion_sources.OPENAI,
+            chat_completion_sources.CHATGPT_SUBSCRIPTION,
             chat_completion_sources.OPENCODE,
             chat_completion_sources.CUSTOM,
             chat_completion_sources.MISTRALAI,

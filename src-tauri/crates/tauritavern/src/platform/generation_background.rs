@@ -159,7 +159,7 @@ mod ios {
         BGContinuedProcessingTask, BGContinuedProcessingTaskRequest,
         BGContinuedProcessingTaskRequestSubmissionStrategy, BGTask, BGTaskScheduler,
     };
-    use objc2_foundation::{NSProgressReporting, NSString};
+    use objc2_foundation::{NSBundle, NSProgressReporting, NSString};
     use objc2_ui_kit::{UIApplication, UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
     use tauri::AppHandle;
     use tauri_plugin_notification::{NotificationExt, PermissionState};
@@ -168,7 +168,18 @@ mod ios {
         GenerationBackgroundOutcome, GenerationBackgroundRuntime, GenerationNotice,
     };
 
-    const CONTINUED_TASK_PREFIX: &str = "com.tauritavern.client.ai-generation";
+    const CONTINUED_TASK_SUFFIX: &str = "ai-generation";
+
+    fn continued_task_prefix() -> Option<String> {
+        let bundle_id = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|id| id.to_string())?;
+        let bundle_id = bundle_id.trim();
+        if bundle_id.is_empty() {
+            return None;
+        }
+        Some(format!("{bundle_id}.{CONTINUED_TASK_SUFFIX}"))
+    }
 
     thread_local! {
         static CONTINUED_TASKS: RefCell<HashMap<String, Retained<BGContinuedProcessingTask>>> =
@@ -259,8 +270,15 @@ mod ios {
         }
 
         fn start_continued(&self, task_id: &str) -> Result<(), DomainError> {
+            let Some(prefix) = continued_task_prefix() else {
+                tracing::warn!(
+                    task_id,
+                    "iOS main bundle identifier is unavailable; generation will continue without continued background protection"
+                );
+                return Ok(());
+            };
             let task_id = task_id.to_string();
-            let identifier = format!("{CONTINUED_TASK_PREFIX}.{}", uuid::Uuid::new_v4());
+            let identifier = format!("{prefix}.{}", uuid::Uuid::new_v4());
             let active = self.continued_tasks.clone();
 
             self.app_handle

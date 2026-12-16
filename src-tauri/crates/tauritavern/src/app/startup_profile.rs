@@ -60,14 +60,31 @@ pub(super) fn initial_tauritavern_settings() -> TauriTavernSettings {
     }
 }
 
-fn factory_ios_profile() -> Option<IosPolicyProfile> {
-    match env!("TAURITAVERN_IOS_POLICY_PROFILE") {
+const COMPILED_IOS_POLICY_MARKER: &str = concat!(
+    "TAURITAVERN_COMPILED_IOS_POLICY_PROFILE=",
+    env!("TAURITAVERN_IOS_POLICY_PROFILE"),
+    "\0",
+);
+
+fn parse_factory_ios_profile_marker(marker: &str) -> Option<IosPolicyProfile> {
+    let value = marker
+        .split_once('=')
+        .map(|(_, value)| value.trim_end_matches('\0'))
+        .unwrap_or_default();
+    match value {
         "" => None,
         value => Some(
             IosPolicyProfile::deserialize(StrDeserializer::<serde::de::value::Error>::new(value))
                 .expect("iOS factory profile was validated by build.rs"),
         ),
     }
+}
+
+fn factory_ios_profile() -> Option<IosPolicyProfile> {
+    // Keep the exact build-time profile marker in the linked binary so CI IPA verification
+    // can assert the compiled-in factory policy directly from the Mach-O executable.
+    let marker = std::hint::black_box(COMPILED_IOS_POLICY_MARKER);
+    parse_factory_ios_profile_marker(marker)
 }
 
 #[cfg(test)]
@@ -131,5 +148,23 @@ mod tests {
         let profile = StartupProfile::load(temp.path()).expect("load startup profile");
 
         assert_eq!(profile.ios_policy.scope, IosPolicyScope::Ignored);
+    }
+
+    #[test]
+    fn compiled_ios_policy_marker_parses_distinct_profiles() {
+        assert_eq!(
+            parse_factory_ios_profile_marker("TAURITAVERN_COMPILED_IOS_POLICY_PROFILE=\0"),
+            None
+        );
+        assert_eq!(
+            parse_factory_ios_profile_marker("TAURITAVERN_COMPILED_IOS_POLICY_PROFILE=full\0"),
+            Some(IosPolicyProfile::Full)
+        );
+        assert_eq!(
+            parse_factory_ios_profile_marker(
+                "TAURITAVERN_COMPILED_IOS_POLICY_PROFILE=ios_external_beta\0"
+            ),
+            Some(IosPolicyProfile::IosExternalBeta)
+        );
     }
 }

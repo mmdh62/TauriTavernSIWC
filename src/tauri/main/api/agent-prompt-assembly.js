@@ -32,8 +32,9 @@ export async function buildPromptAssemblySnapshot(input = {}) {
 /**
  * Raw assembly boundary for Chat's compatibility event, before canonical conversion.
  * @param {Record<string, unknown>} input
+ * @param {ReturnType<typeof import('../../../scripts/openai.js').beginWorldInfoBaselineTurn>} [baselineTurn]
  */
-export async function buildPromptAssemblyPayload(input = {}) {
+export async function buildPromptAssemblyPayload(input = {}, baselineTurn = null) {
     const request = await normalizePromptAssemblyRequest(input);
     const openai = await import('../../../scripts/openai.js');
     if (request.modelId && !hasChatCompletionSource(request.settings)) {
@@ -52,6 +53,7 @@ export async function buildPromptAssemblyPayload(input = {}) {
     const result = await openai.assembleOpenAIChatCompletionPrompt({
         settings,
         model,
+        baselineTurn,
         generationType: request.generationType,
         promptInputs: request.promptInputs,
         macroContext: request.macroContext,

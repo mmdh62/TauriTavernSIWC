@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TauriTavern",
+  "productName": "TauriTavernSIWC",
   "version": "2.5.1",
-  "identifier": "com.tauritavern.client",
+  "identifier": "org.tauritavernsiwc.client",
   "build": {
     "beforeBuildCommand": {
       "script": "node scripts/tauri-before-build.mjs",
@@ -22,7 +22,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "TauriTavern",
+        "title": "TauriTavernSIWC",
         "width": 1280,
         "height": 800,
         "minWidth": 800,
@@ -56,7 +56,7 @@
       "appimage": {
         "bundleMediaFramework": true,
         "files": {
-          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+          "/usr/share/metainfo/org.tauritavernsiwc.client.metainfo.xml": "bundle/linux/org.tauritavernsiwc.client.metainfo.xml"
         }
       },
       "deb": {
@@ -67,7 +67,7 @@
         ],
         "desktopTemplate": "bundle/linux/TauriTavern.desktop",
         "files": {
-          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+          "/usr/share/metainfo/org.tauritavernsiwc.client.metainfo.xml": "bundle/linux/org.tauritavernsiwc.client.metainfo.xml"
         }
       },
       "rpm": {
@@ -82,7 +82,7 @@
         ],
         "desktopTemplate": "bundle/linux/TauriTavern.desktop",
         "files": {
-          "/usr/share/metainfo/com.tauritavern.client.metainfo.xml": "bundle/linux/com.tauritavern.client.metainfo.xml"
+          "/usr/share/metainfo/org.tauritavernsiwc.client.metainfo.xml": "bundle/linux/org.tauritavernsiwc.client.metainfo.xml"
         }
       }
     },
@@ -90,8 +90,7 @@
       "infoPlist": "Info.macos.plist"
     },
     "iOS": {
-      "minimumSystemVersion": "15.0",
-      "developmentTeam": "Y82Q3U47CB"
+      "minimumSystemVersion": "15.0"
     },
     "android": {
       "minSdkVersion": 26

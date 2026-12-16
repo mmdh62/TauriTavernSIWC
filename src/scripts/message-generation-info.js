@@ -34,6 +34,6 @@ export function updateMessageGenerationInfo(messageElement, message, tokenRate) 
         show && tokenRate != null ? t`${tokenRate.toFixed(1)} token/s` : '';
     const cacheElement = messageElement.querySelector('.mes_generation_cache');
     cacheElement.textContent = show && cache?.input_tokens > 0
-        ? t`Cache hit ${(cache.cached_tokens / cache.input_tokens * 100).toFixed(0)}%` : '';
+        ? t`Cache hit ${Math.floor(cache.cached_tokens * 10000 / cache.input_tokens) / 100}%` : '';
     cacheElement.title = cache ? t`Share of input tokens read from cache in this request: ${cache.cached_tokens} / ${cache.input_tokens}` : '';
 }

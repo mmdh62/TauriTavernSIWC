@@ -428,6 +428,10 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::tokenizer_commands::build_openai_logit_bias,
         // Update commands
         super::update_commands::check_for_update,
+        // ChatGPT Subscription (Official SIWC auth lifecycle)
+        super::siwc_commands::siwc_get_status,
+        super::siwc_commands::siwc_start_sign_in,
+        super::siwc_commands::siwc_sign_out,
         // Bridge commands
         super::bridge::emit_event,
         super::bridge::get_client_version,

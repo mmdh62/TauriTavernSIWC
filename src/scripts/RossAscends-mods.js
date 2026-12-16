@@ -43,6 +43,7 @@ import {
 } from './power-user.js';
 
 import { selected_group, is_group_generating, openGroupById } from './group-chats.js';
+import { hasActiveChatGptSubscriptionSession } from './tauritavern/chatgpt-subscription-ui.js';
 import { getTagKeyForEntity, applyTagsOnCharacterSelect } from './tags.js';
 import {
     SECRET_KEYS,
@@ -407,7 +408,19 @@ function RA_autoconnect(PrevApi) {
                 }
                 break;
             case 'openai':
-                if (((secret_state[SECRET_KEYS.OPENAI] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI)
+                if (oai_settings.chat_completion_source == chat_completion_sources.CHATGPT_SUBSCRIPTION) {
+                    void hasActiveChatGptSubscriptionSession().then((active) => {
+                        if (active
+                            && main_api === 'openai'
+                            && oai_settings.chat_completion_source == chat_completion_sources.CHATGPT_SUBSCRIPTION
+                            && online_status === 'no_connection'
+                            && !isConnectionValidationSuspended()
+                        ) {
+                            $('#api_button_openai').trigger('click');
+                        }
+                    });
+                }
+                else if (((secret_state[SECRET_KEYS.OPENAI] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI)
                     || (secret_state[SECRET_KEYS.OPENCODE] && oai_settings.chat_completion_source == chat_completion_sources.OPENCODE)
                     || ((secret_state[SECRET_KEYS.CLAUDE] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.CLAUDE)
                     || (secret_state[SECRET_KEYS.OPENROUTER] && oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER)
