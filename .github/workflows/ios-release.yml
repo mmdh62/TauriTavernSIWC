@@ -1,0 +1,92 @@
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 75
+    env:
+      IOS_BUNDLE_IDENTIFIER: org.tauritavernsiwc.client
+      TAURITAVERN_IOS_POLICY_PROFILE: full
+      ENABLE_IOS_HTTP: "0"
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+
+      - name: Prepare Xcode, Rust and pnpm
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          npm install --global pnpm@11.22.0
+          mkdir -p "$HOME/.local/share/pnpm"
+          for tool in node pnpm; do
+            ln -sf "$(command -v "$tool")" "$HOME/.local/share/pnpm/$tool"
+          done
+
+      - name: Check workspace and sideload preparation
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run check:platform
+          pnpm run check:logging-boundaries
+          pnpm run check:rust-boundaries
+          node --test tests/ios-sideload-prep.test.mjs
+
+      - name: Test macOS host
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p tauritavern --lib --no-default-features -- --test-threads=1
+
+      - name: Prepare and build unsigned device IPA
+        run: bash scripts/ci/build-unsigned-ios.sh
+
+      - name: Verify unsigned IPA and generate manifest
+        run: bash scripts/ci/verify-unsigned-ipa.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ios-unsigned
+          path: |
+            build/ios/TauriTavernSIWC-ios-arm64-unsigned.ipa
+            build/ios/build-manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ios-unsigned
+          path: assets
+      - name: Attach verified files to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          set -euo pipefail
+          cd assets
+          ipa=TauriTavernSIWC-ios-arm64-unsigned.ipa
+          test "$(jq -r .commit build-manifest.json)" = "$GITHUB_SHA"
+          test "$(jq -r .ipa_sha256 build-manifest.json)" = "$(sha256sum "$ipa" | cut -d' ' -f1)"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .tag_name)" = "$TAG"
+          gh release upload "$TAG" "$ipa" build-manifest.json --repo "$GITHUB_REPOSITORY"
