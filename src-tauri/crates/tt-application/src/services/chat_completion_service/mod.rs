@@ -13,6 +13,8 @@ use crate::services::generation_runtime::{
     GenerationRuntime, RegisteredRequest, is_quiet, until_cancelled,
 };
 use crate::services::hashing::hex_lower;
+use crate::services::siwc_service::SiwcService;
+use tt_domain::errors::DomainError;
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::claude_model::supports_one_hour_prompt_cache;
 use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
@@ -27,6 +29,7 @@ use tt_ports::repositories::prompt_cache_repository::{
 };
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::settings_repository::SettingsRepository;
+use tt_ports::siwc::SiwcAccessLease;
 
 mod additional_parameters;
 mod config;
@@ -48,6 +51,7 @@ const OPENAI_SOURCE: &str = ChatCompletionSource::OpenAi.key();
 pub(crate) const STABLE_CHAT_ID_FIELD: &str = "_tauritavern_stable_chat_id";
 const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 const FIREWORKS_SESSION_HEADER: &str = "x-session-affinity";
+const CHATGPT_SUBSCRIPTION_SESSION_HEADER: &str = "session_id";
 const VERTEXAI_PROMPT_CACHE_SESSION_HEADER: &str = "X-Vertex-Ai-Session-Id";
 const AGENT_STRUCTURAL_BODY_OVERRIDE_KEYS: &[&str] = &[
     "messages",
@@ -70,6 +74,7 @@ struct ChatCompletionExecution {
 struct PreparedChatCompletionRequest {
     source: ChatCompletionSource,
     config: ChatCompletionApiConfig,
+    siwc_lease: Option<SiwcAccessLease>,
     endpoint_path: String,
     upstream_payload: Value,
     provider_format: ChatCompletionProviderFormat,
@@ -85,6 +90,7 @@ pub struct ChatCompletionService {
     prompt_cache_repository: Arc<dyn PromptCacheRepository>,
     generation_runtime: Arc<GenerationRuntime>,
     ios_policy: IosPolicyActivationReport,
+    siwc_service: Option<Arc<SiwcService>>,
 }
 
 impl ChatCompletionService {
@@ -103,7 +109,13 @@ impl ChatCompletionService {
             prompt_cache_repository,
             generation_runtime,
             ios_policy,
+            siwc_service: None,
         }
+    }
+
+    pub fn with_siwc_service(mut self, siwc_service: Arc<SiwcService>) -> Self {
+        self.siwc_service = Some(siwc_service);
+        self
     }
 
     fn ios_policy_is_active(&self) -> bool {
@@ -114,13 +126,31 @@ impl ChatCompletionService {
         &self,
         dto: &ChatCompletionStatusRequestDto,
     ) -> Result<Option<ChatCompletionSource>, ApplicationError> {
-        if dto.bypass_status_check {
-            return Ok(None);
-        }
-
         let source = self.resolve_source(&dto.chat_completion_source)?;
         self.ensure_chat_completion_source_allowed(source)?;
         self.ensure_endpoint_overrides_allowed_for_status(dto)?;
+
+        if source == ChatCompletionSource::ChatGptSubscription {
+            if !dto.reverse_proxy.trim().is_empty()
+                || !dto.custom_url.trim().is_empty()
+                || !dto.proxy_password.trim().is_empty()
+            {
+                return Err(ApplicationError::ValidationError(
+                    "ChatGPT Subscription must connect directly to official OpenAI endpoints; reverse proxy and custom URL overrides are not allowed"
+                        .to_string(),
+                ));
+            }
+            if dto.bypass_status_check {
+                return Err(ApplicationError::ValidationError(
+                    "ChatGPT Subscription does not allow bypassing status check".to_string(),
+                ));
+            }
+            return Ok(Some(source));
+        }
+
+        if dto.bypass_status_check {
+            return Ok(None);
+        }
 
         match source {
             ChatCompletionSource::VertexAi
@@ -387,47 +417,100 @@ impl ChatCompletionService {
         };
 
         let model_list_source = resolve_status_model_list_source(source, &dto.custom_api_format)?;
-        let config =
-            config::resolve_status_api_config(source, &dto, &self.secret_repository).await?;
+        let (mut config, siwc_lease) = config::resolve_status_api_config(
+            source,
+            &dto,
+            &self.secret_repository,
+            self.siwc_service.as_ref(),
+        )
+        .await?;
 
-        self.chat_completion_repository
+        match self
+            .chat_completion_repository
             .list_models(model_list_source, &config)
             .await
-            .map_err(ApplicationError::from)
+        {
+            Ok(result) => Ok(result),
+            Err(DomainError::AuthenticationError(_))
+                if source == ChatCompletionSource::ChatGptSubscription =>
+            {
+                if let (Some(siwc), Some(lease)) = (&self.siwc_service, &siwc_lease) {
+                    let refreshed = siwc
+                        .refresh_for_rejected_lease(lease)
+                        .await
+                        .map_err(ApplicationError::from)?;
+                    config.api_key = refreshed.access_token.expose().to_string();
+                    self.chat_completion_repository
+                        .list_models(model_list_source, &config)
+                        .await
+                        .map_err(ApplicationError::from)
+                } else {
+                    Err(ApplicationError::InternalError(
+                        "ChatGPT Subscription service is not configured".to_string(),
+                    ))
+                }
+            }
+            Err(err) => Err(ApplicationError::from(err)),
+        }
     }
 
     async fn execute_generate(
         &self,
         dto: ChatCompletionGenerateRequestDto,
-        on_delta: Option<&mut (dyn FnMut(ChatCompletionStreamDelta) + Send)>,
+        mut on_delta: Option<&mut (dyn FnMut(ChatCompletionStreamDelta) + Send)>,
     ) -> Result<ChatCompletionExecution, ApplicationError> {
-        let prepared = self.prepare_send(dto).await?;
+        let mut prepared = self.prepare_send(dto).await?;
         let provider_format = prepared.provider_format;
 
-        let response = match on_delta {
-            Some(on_delta) => {
-                self.chat_completion_repository
-                    .generate_with_deltas(
-                        prepared.source,
-                        &prepared.config,
-                        &prepared.endpoint_path,
-                        &prepared.upstream_payload,
-                        on_delta,
-                    )
-                    .await
+        let mut attempt = 0u8;
+        let response = loop {
+            let res = match on_delta.as_deref_mut() {
+                Some(on_delta) => {
+                    self.chat_completion_repository
+                        .generate_with_deltas(
+                            prepared.source,
+                            &prepared.config,
+                            &prepared.endpoint_path,
+                            &prepared.upstream_payload,
+                            on_delta,
+                        )
+                        .await
+                }
+                None => {
+                    self.chat_completion_repository
+                        .generate(
+                            prepared.source,
+                            &prepared.config,
+                            &prepared.endpoint_path,
+                            &prepared.upstream_payload,
+                        )
+                        .await
+                }
+            };
+            match res {
+                Ok(resp) => break resp,
+                Err(DomainError::AuthenticationError(_))
+                    if attempt == 0
+                        && prepared.source == ChatCompletionSource::ChatGptSubscription =>
+                {
+                    attempt = 1;
+                    let (Some(siwc), Some(lease)) =
+                        (self.siwc_service.as_ref(), prepared.siwc_lease.as_ref())
+                    else {
+                        return Err(ApplicationError::InternalError(
+                            "ChatGPT Subscription service is not configured".to_string(),
+                        ));
+                    };
+                    let refreshed = siwc
+                        .refresh_for_rejected_lease(lease)
+                        .await
+                        .map_err(ApplicationError::from)?;
+                    prepared.config.api_key = refreshed.access_token.expose().to_string();
+                    prepared.siwc_lease = Some(refreshed);
+                }
+                Err(err) => return Err(ApplicationError::from(err)),
             }
-            None => {
-                self.chat_completion_repository
-                    .generate(
-                        prepared.source,
-                        &prepared.config,
-                        &prepared.endpoint_path,
-                        &prepared.upstream_payload,
-                    )
-                    .await
-            }
-        }
-        .map_err(ApplicationError::from)?;
+        };
 
         Ok(ChatCompletionExecution {
             source: prepared.source,
@@ -446,7 +529,9 @@ impl ChatCompletionService {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let prepared = self.prepare_generate_request(dto).await?;
+        let prepared = self.prepare_generate_request(dto, true).await?;
+        let effective_stream =
+            stream || prepared.source == ChatCompletionSource::ChatGptSubscription;
         let request = self
             .chat_completion_repository
             .describe_request(
@@ -454,7 +539,7 @@ impl ChatCompletionService {
                 &prepared.config,
                 &prepared.endpoint_path,
                 &prepared.upstream_payload,
-                if stream {
+                if effective_stream {
                     GenerationCall::GenerateStream
                 } else {
                     GenerationCall::Generate
@@ -476,7 +561,7 @@ impl ChatCompletionService {
         &self,
         dto: ChatCompletionGenerateRequestDto,
     ) -> Result<PreparedChatCompletionRequest, ApplicationError> {
-        let mut prepared = self.prepare_generate_request(dto).await?;
+        let mut prepared = self.prepare_generate_request(dto, false).await?;
         if let Some((key, snapshot)) = prepared.prompt_digests.take() {
             self.prompt_cache_repository
                 .save_prompt_digests(key, snapshot)
@@ -489,6 +574,7 @@ impl ChatCompletionService {
     async fn prepare_generate_request(
         &self,
         dto: ChatCompletionGenerateRequestDto,
+        is_preview: bool,
     ) -> Result<PreparedChatCompletionRequest, ApplicationError> {
         let source = self.resolve_generate_source(&dto)?;
         let additional_parameters = AdditionalParameters::from_payload(&dto.payload)?;
@@ -497,19 +583,36 @@ impl ChatCompletionService {
         let settings = self.load_tauritavern_settings().await?;
         let prompt_caching_hints =
             prompt_caching_plan::PromptCachingRequestHints::from_payload(&dto.payload)?;
-        let mut config = config::resolve_generate_api_config(
+        let (mut config, siwc_lease) = config::resolve_generate_api_config(
             source,
             &dto,
             &additional_parameters,
+            is_preview,
             &self.secret_repository,
+            self.siwc_service.as_ref(),
         )
         .await?;
-        apply_chat_session_header(source, &dto.payload, &mut config)?;
+        let siwc_routing_key = resolve_chatgpt_subscription_routing_key(source, &dto.payload);
+        apply_chat_session_header(
+            source,
+            &dto.payload,
+            siwc_routing_key.as_deref(),
+            &mut config,
+        )?;
         let (endpoint_path, mut upstream_payload) = payload::build_payload(source, dto.payload)?;
+        if let Some(routing_key) = siwc_routing_key
+            && let Some(object) = upstream_payload.as_object_mut()
+        {
+            object.insert("prompt_cache_key".to_string(), Value::String(routing_key));
+        }
         additional_parameters.apply_body_overrides(&mut upstream_payload)?;
+        if source == ChatCompletionSource::ChatGptSubscription {
+            ensure_chatgpt_subscription_payload_invariants(&upstream_payload)?;
+        }
         let mut prepared = PreparedChatCompletionRequest {
             source,
             config,
+            siwc_lease,
             endpoint_path,
             upstream_payload,
             provider_format,
@@ -564,19 +667,50 @@ impl ChatCompletionService {
         sender: GenerationStreamSender,
         cancel: GenerationCancelReceiver,
     ) -> Result<(), ApplicationError> {
-        let prepared = self.prepare_send(dto).await?;
+        let mut prepared = self.prepare_send(dto).await?;
 
-        self.chat_completion_repository
+        match self
+            .chat_completion_repository
             .generate_stream(
                 prepared.source,
                 &prepared.config,
                 &prepared.endpoint_path,
                 &prepared.upstream_payload,
-                sender,
-                cancel,
+                sender.clone(),
+                cancel.clone(),
             )
             .await
-            .map_err(ApplicationError::from)
+        {
+            Ok(()) => Ok(()),
+            Err(DomainError::AuthenticationError(_))
+                if prepared.source == ChatCompletionSource::ChatGptSubscription =>
+            {
+                let (Some(siwc), Some(lease)) =
+                    (self.siwc_service.as_ref(), prepared.siwc_lease.as_ref())
+                else {
+                    return Err(ApplicationError::InternalError(
+                        "ChatGPT Subscription service is not configured".to_string(),
+                    ));
+                };
+                let refreshed = siwc
+                    .refresh_for_rejected_lease(lease)
+                    .await
+                    .map_err(ApplicationError::from)?;
+                prepared.config.api_key = refreshed.access_token.expose().to_string();
+                self.chat_completion_repository
+                    .generate_stream(
+                        prepared.source,
+                        &prepared.config,
+                        &prepared.endpoint_path,
+                        &prepared.upstream_payload,
+                        sender,
+                        cancel,
+                    )
+                    .await
+                    .map_err(ApplicationError::from)
+            }
+            Err(err) => Err(ApplicationError::from(err)),
+        }
     }
 
     pub async fn start_stream(
@@ -761,9 +895,31 @@ fn has_configured_header(config: &ChatCompletionApiConfig, header_name: &str) ->
         .any(|key| key.eq_ignore_ascii_case(header_name))
 }
 
+fn resolve_chatgpt_subscription_routing_key(
+    source: ChatCompletionSource,
+    payload: &Map<String, Value>,
+) -> Option<String> {
+    if source != ChatCompletionSource::ChatGptSubscription
+        || crate::services::generation_runtime::is_quiet(payload)
+    {
+        return None;
+    }
+    payload
+        .get(STABLE_CHAT_ID_FIELD)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(chatgpt_subscription_session_key)
+}
+
+fn chatgpt_subscription_session_key(stable_chat_id: &str) -> String {
+    let digest = Sha256::digest(format!("tauritavern:siwc-session:{stable_chat_id}").as_bytes());
+    format!("tt-siwc-{}", &hex_lower(&digest)[..32])
+}
+
 fn apply_chat_session_header(
     source: ChatCompletionSource,
     payload: &Map<String, Value>,
+    siwc_routing_key: Option<&str>,
     config: &mut ChatCompletionApiConfig,
 ) -> Result<(), ApplicationError> {
     let stable_chat_id = payload
@@ -799,6 +955,16 @@ fn apply_chat_session_header(
                 config.extra_headers.insert(
                     FIREWORKS_SESSION_HEADER.to_string(),
                     hex_lower(&digest)[..16].to_string(),
+                );
+            }
+        }
+        ChatCompletionSource::ChatGptSubscription
+            if !has_configured_header(config, CHATGPT_SUBSCRIPTION_SESSION_HEADER) =>
+        {
+            if let Some(routing_key) = siwc_routing_key {
+                config.extra_headers.insert(
+                    CHATGPT_SUBSCRIPTION_SESSION_HEADER.to_string(),
+                    routing_key.to_string(),
                 );
             }
         }
@@ -842,6 +1008,66 @@ fn apply_nanogpt_claude_cache_control(payload: &mut Value, ttl: &str) -> bool {
     );
 
     true
+}
+
+fn ensure_chatgpt_subscription_payload_invariants(payload: &Value) -> Result<(), ApplicationError> {
+    let Some(object) = payload.as_object() else {
+        return Err(ApplicationError::ValidationError(
+            "ChatGPT Subscription request payload must be a JSON object".to_string(),
+        ));
+    };
+    if object.get("store") != Some(&Value::Bool(false)) {
+        return Err(ApplicationError::ValidationError(
+            "ChatGPT Subscription requires store=false and cannot be overridden".to_string(),
+        ));
+    }
+    if object.get("stream") != Some(&Value::Bool(true)) {
+        return Err(ApplicationError::ValidationError(
+            "ChatGPT Subscription requires stream=true and cannot be overridden".to_string(),
+        ));
+    }
+    for forbidden in [
+        "previous_response_id",
+        "temperature",
+        "top_p",
+        "seed",
+        "metadata",
+        CHAT_COMPLETION_PROVIDER_STATE_FIELD,
+    ] {
+        if object.contains_key(forbidden) {
+            return Err(ApplicationError::ValidationError(format!(
+                "ChatGPT Subscription does not allow `{forbidden}` in request body"
+            )));
+        }
+    }
+    let has_non_empty_input = object
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if !has_non_empty_input {
+        return Err(ApplicationError::ValidationError(
+            "ChatGPT Subscription requires a non-empty `input` array".to_string(),
+        ));
+    }
+    if let Some(instructions) = object.get("instructions")
+        && !instructions
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(ApplicationError::ValidationError(
+            "ChatGPT Subscription `instructions` override must be a non-empty string".to_string(),
+        ));
+    }
+    if let Some(prompt_cache_key) = object.get("prompt_cache_key")
+        && !prompt_cache_key
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(ApplicationError::ValidationError(
+            "ChatGPT Subscription `prompt_cache_key` must be a non-empty string".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -942,6 +1168,7 @@ mod tests {
             apply_chat_session_header(
                 ChatCompletionSource::OpenCode,
                 missing_id.as_object().unwrap(),
+                None,
                 &mut opencode,
             )
             .is_err()
@@ -949,6 +1176,7 @@ mod tests {
         apply_chat_session_header(
             ChatCompletionSource::OpenCode,
             payload.as_object().unwrap(),
+            None,
             &mut opencode,
         )
         .unwrap();
@@ -961,6 +1189,7 @@ mod tests {
         apply_chat_session_header(
             ChatCompletionSource::Fireworks,
             missing_id.as_object().unwrap(),
+            None,
             &mut fireworks,
         )
         .unwrap();
@@ -968,12 +1197,97 @@ mod tests {
         apply_chat_session_header(
             ChatCompletionSource::Fireworks,
             payload.as_object().unwrap(),
+            None,
             &mut fireworks,
         )
         .unwrap();
         let affinity = &fireworks.extra_headers["x-session-affinity"];
         assert_eq!(affinity.len(), 16);
         assert!(affinity.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        let quiet_payload = json!({
+            "type": " QUIET ",
+            "_tauritavern_stable_chat_id": "stable-chat"
+        });
+        assert!(
+            super::resolve_chatgpt_subscription_routing_key(
+                ChatCompletionSource::ChatGptSubscription,
+                quiet_payload.as_object().unwrap(),
+            )
+            .is_none()
+        );
+        let blank_id = json!({ "_tauritavern_stable_chat_id": "   \n\t " });
+        assert!(
+            super::resolve_chatgpt_subscription_routing_key(
+                ChatCompletionSource::ChatGptSubscription,
+                blank_id.as_object().unwrap(),
+            )
+            .is_none()
+        );
+
+        let siwc_key = super::resolve_chatgpt_subscription_routing_key(
+            ChatCompletionSource::ChatGptSubscription,
+            payload.as_object().unwrap(),
+        )
+        .expect("non-quiet SIWC chat should derive routing key");
+        assert!(siwc_key.starts_with("tt-siwc-"));
+        assert_eq!(siwc_key.len(), "tt-siwc-".len() + 32);
+        assert!(!siwc_key.contains("stable"));
+
+        let mut siwc = config();
+        apply_chat_session_header(
+            ChatCompletionSource::ChatGptSubscription,
+            missing_id.as_object().unwrap(),
+            None,
+            &mut siwc,
+        )
+        .unwrap();
+        assert!(siwc.extra_headers.is_empty());
+
+        apply_chat_session_header(
+            ChatCompletionSource::ChatGptSubscription,
+            payload.as_object().unwrap(),
+            Some(&siwc_key),
+            &mut siwc,
+        )
+        .unwrap();
+        assert_eq!(siwc.extra_headers["session_id"], siwc_key);
+
+        assert!(
+            super::ensure_chatgpt_subscription_payload_invariants(&json!({
+                "store": false,
+                "stream": true,
+                "input": []
+            }))
+            .is_err()
+        );
+        assert!(
+            super::ensure_chatgpt_subscription_payload_invariants(&json!({
+                "store": false,
+                "stream": true,
+                "input": [{ "role": "user", "content": "hi" }],
+                "instructions": 123
+            }))
+            .is_err()
+        );
+        assert!(
+            super::ensure_chatgpt_subscription_payload_invariants(&json!({
+                "store": false,
+                "stream": true,
+                "input": [{ "role": "user", "content": "hi" }],
+                "instructions": "   "
+            }))
+            .is_err()
+        );
+        assert!(
+            super::ensure_chatgpt_subscription_payload_invariants(&json!({
+                "store": false,
+                "stream": true,
+                "input": [{ "role": "developer", "content": "rules" }],
+                "prompt_cache_key": siwc_key
+            }))
+            .is_ok()
+        );
     }
 
     #[test]

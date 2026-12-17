@@ -43,6 +43,14 @@ fn main() {
     };
     println!("cargo:rerun-if-changed=capabilities");
 
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        // Expose Tauri's compiled resource to the library test harness (see lib.rs).
+        println!(
+            "cargo:rustc-link-search=native={}",
+            std::env::var("OUT_DIR").unwrap()
+        );
+    }
+
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .capabilities_path_pattern(capabilities)

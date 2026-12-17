@@ -10,6 +10,7 @@ use crate::dto::chat_completion_dto::{
 use crate::errors::ApplicationError;
 use crate::services::openrouter;
 use crate::services::selected_secret::{read_selected_secret, requested_secret_id};
+use crate::services::siwc_service::SiwcService;
 use tt_domain::models::claude_model::is_vertex_ai_claude_model_id;
 use tt_domain::models::endpoint_url::{
     HostLabel, append_endpoint_segments, parse_user_http_endpoint,
@@ -23,6 +24,7 @@ use tt_ports::repositories::chat_completion_repository::{
     AnthropicBetaHeaderMode, ChatCompletionApiConfig, ChatCompletionSource,
 };
 use tt_ports::repositories::secret_repository::SecretRepository;
+use tt_ports::siwc::SiwcAccessLease;
 
 use super::additional_parameters::AdditionalParameters;
 use super::opencode::{self, OpenCodeApiFormat};
@@ -93,7 +95,8 @@ pub(super) async fn resolve_status_api_config(
     source: ChatCompletionSource,
     dto: &ChatCompletionStatusRequestDto,
     secret_repository: &Arc<dyn SecretRepository>,
-) -> Result<ChatCompletionApiConfig, ApplicationError> {
+    siwc_service: Option<&Arc<SiwcService>>,
+) -> Result<(ChatCompletionApiConfig, Option<SiwcAccessLease>), ApplicationError> {
     let reverse_proxy = dto.reverse_proxy.trim();
     let proxy_password = dto.proxy_password.trim();
 
@@ -121,7 +124,9 @@ pub(super) async fn resolve_status_api_config(
             ..Default::default()
         },
         ApiConfigPurpose::Status,
+        false,
         secret_repository,
+        siwc_service,
     )
     .await
 }
@@ -130,10 +135,14 @@ pub(super) async fn resolve_generate_api_config(
     source: ChatCompletionSource,
     dto: &ChatCompletionGenerateRequestDto,
     additional_parameters: &AdditionalParameters,
+    is_preview: bool,
     secret_repository: &Arc<dyn SecretRepository>,
-) -> Result<ChatCompletionApiConfig, ApplicationError> {
-    let reverse_proxy = dto.get_string("reverse_proxy").unwrap_or_default().trim();
-    let proxy_password = dto.get_string("proxy_password").unwrap_or_default().trim();
+    siwc_service: Option<&Arc<SiwcService>>,
+) -> Result<(ChatCompletionApiConfig, Option<SiwcAccessLease>), ApplicationError> {
+    let reverse_proxy_raw = get_payload_string(&dto.payload, "reverse_proxy")?;
+    let reverse_proxy = reverse_proxy_raw.trim();
+    let proxy_password_raw = get_payload_string(&dto.payload, "proxy_password")?;
+    let proxy_password = proxy_password_raw.trim();
     let custom_url_raw = get_payload_string(&dto.payload, "custom_url")?;
     let custom_url = custom_url_raw.trim();
     let zai_endpoint = get_payload_string(&dto.payload, "zai_endpoint")?;
@@ -163,7 +172,7 @@ pub(super) async fn resolve_generate_api_config(
     let additional_headers = additional_parameters.headers()?;
 
     if source == ChatCompletionSource::VertexAi {
-        return resolve_vertexai_generate_api_config(
+        let config = resolve_vertexai_generate_api_config(
             &dto.payload,
             reverse_proxy,
             proxy_password,
@@ -171,7 +180,8 @@ pub(super) async fn resolve_generate_api_config(
             secret_id.as_deref(),
             secret_repository,
         )
-        .await;
+        .await?;
+        return Ok((config, None));
     }
 
     resolve_api_config(
@@ -201,7 +211,9 @@ pub(super) async fn resolve_generate_api_config(
             secret_id: secret_id.as_deref(),
         },
         ApiConfigPurpose::Generate,
+        is_preview,
         secret_repository,
+        siwc_service,
     )
     .await
 }
@@ -215,12 +227,75 @@ async fn resolve_api_config(
     additional_headers: HashMap<String, String>,
     hints: ApiConfigHints<'_>,
     purpose: ApiConfigPurpose,
+    is_preview: bool,
     secret_repository: &Arc<dyn SecretRepository>,
-) -> Result<ChatCompletionApiConfig, ApplicationError> {
+    siwc_service: Option<&Arc<SiwcService>>,
+) -> Result<(ChatCompletionApiConfig, Option<SiwcAccessLease>), ApplicationError> {
     let user_endpoint =
         resolve_user_configured_endpoint(source, reverse_proxy, custom_url)?.map(String::from);
 
     match source {
+        ChatCompletionSource::ChatGptSubscription => {
+            if !reverse_proxy.is_empty() || !custom_url.is_empty() || !proxy_password.is_empty() {
+                return Err(ApplicationError::ValidationError(
+                    "ChatGPT Subscription must connect directly to official OpenAI endpoints; reverse proxy and custom URL overrides are not allowed"
+                        .to_string(),
+                ));
+            }
+            if additional_headers.keys().any(|key| {
+                let k = key.trim();
+                k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("accept")
+                    || k.eq_ignore_ascii_case("content-type")
+            }) {
+                return Err(ApplicationError::ValidationError(
+                    "ChatGPT Subscription does not allow overriding Authorization, Accept, or Content-Type headers"
+                        .to_string(),
+                ));
+            }
+            if is_preview {
+                return Ok((
+                    ChatCompletionApiConfig {
+                        base_url: OPENAI_API_BASE.to_string(),
+                        user_configured_endpoint: false,
+                        api_key: "siwc-preview-placeholder".to_string(),
+                        authorization_header: None,
+                        vertexai_service_account_json: None,
+                        extra_headers: HashMap::new(),
+                        additional_headers,
+                        anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+                        aws_bedrock_custom_response_path: None,
+                        aws_bedrock_custom_stream_path: None,
+                    },
+                    None,
+                ));
+            }
+            let siwc = siwc_service.ok_or_else(|| {
+                ApplicationError::InternalError(
+                    "ChatGPT Subscription service is not configured".to_string(),
+                )
+            })?;
+            let lease = siwc
+                .get_valid_access_lease()
+                .await
+                .map_err(ApplicationError::from)?;
+
+            Ok((
+                ChatCompletionApiConfig {
+                    base_url: OPENAI_API_BASE.to_string(),
+                    user_configured_endpoint: false,
+                    api_key: lease.access_token.expose().to_string(),
+                    authorization_header: None,
+                    vertexai_service_account_json: None,
+                    extra_headers: HashMap::new(),
+                    additional_headers,
+                    anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+                    aws_bedrock_custom_response_path: None,
+                    aws_bedrock_custom_stream_path: None,
+                },
+                Some(lease),
+            ))
+        }
         ChatCompletionSource::Custom => {
             let base_url = user_endpoint.expect("custom sources require a configured endpoint");
             let extra_headers = source_extra_headers(source);
@@ -238,18 +313,21 @@ async fn resolve_api_config(
                 .unwrap_or_default()
             };
 
-            Ok(ChatCompletionApiConfig {
-                base_url,
-                user_configured_endpoint: true,
-                api_key,
-                authorization_header: None,
-                vertexai_service_account_json: None,
-                extra_headers,
-                additional_headers,
-                anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
-                aws_bedrock_custom_response_path: None,
-                aws_bedrock_custom_stream_path: None,
-            })
+            Ok((
+                ChatCompletionApiConfig {
+                    base_url,
+                    user_configured_endpoint: true,
+                    api_key,
+                    authorization_header: None,
+                    vertexai_service_account_json: None,
+                    extra_headers,
+                    additional_headers,
+                    anthropic_beta_header_mode: AnthropicBetaHeaderMode::None,
+                    aws_bedrock_custom_response_path: None,
+                    aws_bedrock_custom_stream_path: None,
+                },
+                None,
+            ))
         }
         _ => {
             let user_configured_endpoint = user_endpoint.is_some();
@@ -287,18 +365,21 @@ async fn resolve_api_config(
             let (aws_bedrock_custom_response_path, aws_bedrock_custom_stream_path) =
                 aws_bedrock_custom_paths(source, &hints);
 
-            Ok(ChatCompletionApiConfig {
-                base_url,
-                user_configured_endpoint,
-                api_key,
-                authorization_header: None,
-                vertexai_service_account_json: None,
-                extra_headers,
-                additional_headers,
-                anthropic_beta_header_mode: source_anthropic_beta_header_mode(source),
-                aws_bedrock_custom_response_path,
-                aws_bedrock_custom_stream_path,
-            })
+            Ok((
+                ChatCompletionApiConfig {
+                    base_url,
+                    user_configured_endpoint,
+                    api_key,
+                    authorization_header: None,
+                    vertexai_service_account_json: None,
+                    extra_headers,
+                    additional_headers,
+                    anthropic_beta_header_mode: source_anthropic_beta_header_mode(source),
+                    aws_bedrock_custom_response_path,
+                    aws_bedrock_custom_stream_path,
+                },
+                None,
+            ))
         }
     }
 }
@@ -439,7 +520,9 @@ fn default_base_url(
     hints: &ApiConfigHints<'_>,
 ) -> Result<String, ApplicationError> {
     let base_url = match source {
-        ChatCompletionSource::OpenAi => OPENAI_API_BASE.to_string(),
+        ChatCompletionSource::OpenAi | ChatCompletionSource::ChatGptSubscription => {
+            OPENAI_API_BASE.to_string()
+        }
         ChatCompletionSource::OpenCode => opencode::base_url(hints.opencode_endpoint)?.to_string(),
         ChatCompletionSource::OpenRouter => OPENROUTER_API_BASE.to_string(),
         ChatCompletionSource::Claude => CLAUDE_API_BASE.to_string(),
@@ -708,7 +791,16 @@ mod tests {
         secret_repository: &Arc<dyn SecretRepository>,
     ) -> Result<ChatCompletionApiConfig, ApplicationError> {
         let additional_parameters = AdditionalParameters::from_payload(&dto.payload)?;
-        resolve_generate_api_config(source, dto, &additional_parameters, secret_repository).await
+        resolve_generate_api_config(
+            source,
+            dto,
+            &additional_parameters,
+            false,
+            secret_repository,
+            None,
+        )
+        .await
+        .map(|(config, _)| config)
     }
 
     #[async_trait]
@@ -804,8 +896,8 @@ mod tests {
             ..Default::default()
         };
 
-        let config =
-            resolve_status_api_config(ChatCompletionSource::OpenAi, &dto, &secret_repository)
+        let (config, _) =
+            resolve_status_api_config(ChatCompletionSource::OpenAi, &dto, &secret_repository, None)
                 .await
                 .unwrap();
 
@@ -826,8 +918,8 @@ mod tests {
             ..Default::default()
         };
 
-        let config =
-            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository)
+        let (config, _) =
+            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository, None)
                 .await
                 .expect("status config should resolve");
 
@@ -861,7 +953,7 @@ mod tests {
         };
 
         let error =
-            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository)
+            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository, None)
                 .await
                 .expect_err("numeric custom headers should fail");
 
@@ -887,11 +979,13 @@ mod tests {
 
         let additional_parameters =
             AdditionalParameters::from_payload(&dto.payload).expect("additional parameters parse");
-        let config = resolve_generate_api_config(
+        let (config, _) = resolve_generate_api_config(
             ChatCompletionSource::Custom,
             &dto,
             &additional_parameters,
+            false,
             &secret_repository,
+            None,
         )
         .await
         .expect("generate config should resolve");
@@ -1239,8 +1333,8 @@ mod tests {
             ..Default::default()
         };
 
-        let config =
-            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository)
+        let (config, _) =
+            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository, None)
                 .await
                 .expect("status config should resolve");
 
@@ -1268,8 +1362,8 @@ mod tests {
             ..Default::default()
         };
 
-        let config =
-            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository)
+        let (config, _) =
+            resolve_status_api_config(ChatCompletionSource::Custom, &dto, &secret_repository, None)
                 .await
                 .expect("status config should resolve");
 
@@ -1310,5 +1404,61 @@ mod tests {
             config.additional_headers.get("X-Debug").map(String::as_str),
             Some("true")
         );
+    }
+
+    #[tokio::test]
+    async fn chatgpt_subscription_rejects_proxy_custom_url_and_authorization_override() {
+        let secret_repository: Arc<dyn SecretRepository> = Arc::new(TestSecretRepository::active(
+            SecretKeys::OPENAI,
+            "sk-unrelated-api-key",
+        ));
+
+        let status_with_proxy = ChatCompletionStatusRequestDto {
+            chat_completion_source: "chatgpt_subscription".to_string(),
+            reverse_proxy: "https://proxy.example.com/v1".to_string(),
+            ..Default::default()
+        };
+        let err = resolve_status_api_config(
+            ChatCompletionSource::ChatGptSubscription,
+            &status_with_proxy,
+            &secret_repository,
+            None,
+        )
+        .await
+        .expect_err("reverse proxy must be rejected for ChatGPT Subscription");
+        assert!(err.to_string().contains("reverse proxy") || err.to_string().contains("direct"));
+
+        let status_with_auth_header = ChatCompletionStatusRequestDto {
+            chat_completion_source: "chatgpt_subscription".to_string(),
+            custom_include_headers: json!("Authorization: Bearer evil"),
+            ..Default::default()
+        };
+        let err = resolve_status_api_config(
+            ChatCompletionSource::ChatGptSubscription,
+            &status_with_auth_header,
+            &secret_repository,
+            None,
+        )
+        .await
+        .expect_err("Authorization header override must be rejected for ChatGPT Subscription");
+        assert!(err.to_string().contains("Authorization"));
+
+        let generate_with_custom_url = ChatCompletionGenerateRequestDto {
+            payload: json!({
+                "chat_completion_source": "chatgpt_subscription",
+                "custom_url": "https://evil.example.com/v1"
+            })
+            .as_object()
+            .cloned()
+            .expect("payload object"),
+        };
+        let err = resolve_generate_for_test(
+            ChatCompletionSource::ChatGptSubscription,
+            &generate_with_custom_url,
+            &secret_repository,
+        )
+        .await
+        .expect_err("custom_url must be rejected for ChatGPT Subscription");
+        assert!(err.to_string().contains("direct") || err.to_string().contains("custom"));
     }
 }

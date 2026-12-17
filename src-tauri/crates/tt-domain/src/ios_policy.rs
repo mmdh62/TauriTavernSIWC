@@ -609,6 +609,14 @@ pub fn resolve_ios_policy_activation_report(
 
     let mut capabilities = IosPolicyCapabilities::baseline(config.profile);
     let overridden_capabilities = config.overrides.capabilities.apply(&mut capabilities);
+    if factory_profile == Some(IosPolicyProfile::IosInternalFull)
+        && config.profile == IosPolicyProfile::Full
+        && !overridden_capabilities
+            .iter()
+            .any(|path| path == "updates.startup_check")
+    {
+        capabilities.updates.startup_check = false;
+    }
     capabilities.validate()?;
 
     Ok(IosPolicyActivationReport {
@@ -738,6 +746,27 @@ mod tests {
                 .to_string()
                 .contains("leaves no chat completion source"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn ios_internal_full_factory_profile_disables_startup_check_even_with_legacy_full_seed() {
+        let report = resolve_ios_policy_activation_report(
+            IosPolicyScope::Ios,
+            Some(&serde_json::json!({
+                "version": 1,
+                "profile": "full"
+            })),
+            Some(IosPolicyProfile::IosInternalFull),
+        )
+        .expect("resolve with ios_internal_full factory profile");
+
+        assert!(!report.capabilities.updates.startup_check);
+        assert!(
+            report
+                .capabilities
+                .llm
+                .allows_chat_completion_source(ChatCompletionSource::ChatGptSubscription)
         );
     }
 }

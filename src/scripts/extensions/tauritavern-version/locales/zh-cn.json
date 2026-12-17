@@ -1,5 +1,5 @@
 {
-    "ttv_version.panel_title": "TauriTavern 版本",
+    "ttv_version.panel_title": "TauriTavernSIWC 版本",
     "ttv_version.app_version_label": "应用版本",
     "ttv_version.compat_label": "兼容基线",
     "ttv_version.git_label": "Git 信息",
@@ -34,7 +34,7 @@
     "ttv_version.export_success": "导出完成。",
     "ttv_version.export_failed": "导出日志包失败：${0}",
     "ttv_version.ok": "确定",
-    "ttv_version.popup_title": "发现 TauriTavern 更新：${0}",
+    "ttv_version.popup_title": "发现 TauriTavernSIWC 更新：${0}",
     "ttv_version.popup_note": "可以稍后再更新，手动检查入口仍然会保留。",
     "ttv_version.popup_download": "前往下载",
     "ttv_version.popup_later": "稍后",

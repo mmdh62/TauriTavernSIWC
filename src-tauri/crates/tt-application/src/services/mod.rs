@@ -53,6 +53,7 @@ pub mod searxng_search_service;
 pub mod secret_service;
 mod selected_secret;
 pub mod settings_service;
+pub mod siwc_service;
 pub mod skill_service;
 pub mod sprite_service;
 pub mod stable_diffusion_service;

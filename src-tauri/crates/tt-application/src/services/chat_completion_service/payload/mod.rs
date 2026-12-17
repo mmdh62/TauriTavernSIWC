@@ -59,6 +59,11 @@ pub(super) fn build_payload(
         prompt_post_processing::apply_custom_prompt_post_processing(&mut payload);
     }
 
+    if source == ChatCompletionSource::ChatGptSubscription {
+        openai_reasoning::prepare_openai_reasoning_request(&mut payload);
+        return openai_responses::build_chatgpt_subscription(payload);
+    }
+
     if source == ChatCompletionSource::OpenAi
         && format == ChatCompletionProviderFormat::OpenAiResponses
     {
@@ -67,6 +72,9 @@ pub(super) fn build_payload(
     }
 
     let (endpoint, mut body) = match source {
+        ChatCompletionSource::ChatGptSubscription => {
+            unreachable!("ChatGPT Subscription is handled via build_chatgpt_subscription above")
+        }
         ChatCompletionSource::OpenAi
         | ChatCompletionSource::Groq
         | ChatCompletionSource::SiliconFlow
@@ -348,32 +356,42 @@ mod tests {
             ("gpt-6.1-terra", "none"),
             ("gpt-6.2-astra", "low"),
             ("gpt-6.2-sol", "low"),
+            ("gpt-6.3-astra", "low"),
         ] {
             for (effort, expected) in [("min", minimum_effort), ("max", "max")] {
                 let payload = json!({
                     "model": model,
                     "messages": [{"role": "user", "content": "hello"}],
                     "temperature": 0.7,
+                    "top_p": 0.9,
                     "reasoning_effort": effort
                 })
                 .as_object()
                 .cloned()
                 .expect("payload must be object");
 
-                let (endpoint, upstream) = build_payload(ChatCompletionSource::OpenAi, payload)
-                    .expect("payload should build");
+                for source in [
+                    ChatCompletionSource::OpenAi,
+                    ChatCompletionSource::ChatGptSubscription,
+                ] {
+                    let (endpoint, upstream) =
+                        build_payload(source, payload.clone()).expect("payload should build");
 
-                assert_eq!(endpoint, "/responses", "{model}");
-                assert_eq!(upstream["model"], model);
-                assert_eq!(
-                    upstream["reasoning"]["effort"], expected,
-                    "{model} {effort}"
-                );
-                assert_eq!(
-                    upstream.get("temperature").is_some(),
-                    expected == "none",
-                    "{model} {effort}"
-                );
+                    assert_eq!(endpoint, "/responses", "{source:?} {model}");
+                    assert_eq!(upstream["model"], model);
+                    assert_eq!(
+                        upstream["reasoning"]["effort"], expected,
+                        "{source:?} {model} {effort}"
+                    );
+                    for key in ["temperature", "top_p"] {
+                        let sampling = source == ChatCompletionSource::OpenAi && expected == "none";
+                        assert_eq!(
+                            upstream.get(key),
+                            sampling.then(|| &payload[key]),
+                            "{source:?} {model} {effort} {key}"
+                        );
+                    }
+                }
             }
         }
     }

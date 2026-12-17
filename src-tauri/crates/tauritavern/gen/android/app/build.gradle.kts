@@ -21,7 +21,7 @@ android {
     namespace = "com.tauritavern.client"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "com.tauritavern.client"
+        applicationId = "org.tauritavernsiwc.client"
         minSdk = 26
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()

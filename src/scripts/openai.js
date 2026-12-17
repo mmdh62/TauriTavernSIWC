@@ -8,10 +8,13 @@ import { Fuse, DOMPurify } from '../lib.js';
 import {
     abortStatusCheck,
     cancelStatusCheck,
+    chat_metadata,
     characters,
     event_types,
     eventSource,
     Generate,
+    getCharacterCardFieldsSource,
+    getCurrentChatId,
     getInChatInjectionDepths,
     getMediaDisplay,
     getMediaIndex,
@@ -59,6 +62,20 @@ import { readSecretState, resolveSecretKey, SECRET_KEYS, secret_state, writeSecr
 import { getEventSourceStream } from './sse-stream.js';
 import { getCustomEndpointPreview } from './tauritavern/custom-endpoint.js';
 import { appendClaudeRefusalWarning, ClaudeNativeStreamAccumulator, getClaudeStopStatus, hasClaudeToolUse } from './tauritavern/claude-native-stream.js';
+import {
+    fetchChatGptSubscriptionStatus,
+    initChatGptSubscriptionUi,
+    isChatGptSubscriptionReady,
+    refreshChatGptSubscriptionUi,
+    renderChatGptSubscriptionUiSync,
+} from './tauritavern/chatgpt-subscription-ui.js';
+import { hasTurnDependentMacro } from './world-info.js';
+import {
+    createWorldInfoBaselineTurn,
+    getWorldInfoBaselineState,
+    planWorldInfoBaselineSplit,
+    resetWorldInfoBaselines,
+} from './tauritavern/world-info-cache-baseline.js';
 import {
     createThumbnail,
     delay,
@@ -199,6 +216,7 @@ export let model_list = [];
 
 export const chat_completion_sources = {
     OPENAI: 'openai',
+    CHATGPT_SUBSCRIPTION: 'chatgpt_subscription',
     OPENCODE: 'opencode',
     CLAUDE: 'claude',
     OPENROUTER: 'openrouter',
@@ -235,6 +253,7 @@ const custom_model_option_values = new Set([
 
 const chatCompletionModelControls = {
     [chat_completion_sources.OPENAI]: { selector: '#model_openai_select', settingKey: 'openai_model', label: 'OpenAI', supportsCustomModels: true },
+    [chat_completion_sources.CHATGPT_SUBSCRIPTION]: { selector: '#model_chatgpt_subscription_select', settingKey: 'chatgpt_subscription_model', label: 'ChatGPT Subscription', supportsCustomModels: true },
     [chat_completion_sources.OPENCODE]: { selector: '#model_opencode_select', settingKey: 'opencode_model', label: 'OpenCode', supportsCustomModels: true },
     [chat_completion_sources.CLAUDE]: { selector: '#model_claude_select', settingKey: 'claude_model', label: 'Claude', supportsCustomModels: true },
     [chat_completion_sources.OPENROUTER]: { selector: '#model_openrouter_select', settingKey: 'openrouter_model', label: 'OpenRouter', supportsCustomModels: true },
@@ -518,6 +537,8 @@ export const settingsToUpdate = {
     repetition_penalty: ['#repetition_penalty_openai', 'repetition_penalty_openai', false, false],
     max_context_unlocked: ['#oai_max_context_unlocked', 'max_context_unlocked', true, false],
     openai_model: ['#model_openai_select', 'openai_model', false, true],
+    chatgpt_subscription_model: ['#model_chatgpt_subscription_select', 'chatgpt_subscription_model', false, true],
+    chatgpt_subscription_split_world_info: ['#chatgpt_subscription_split_world_info', 'chatgpt_subscription_split_world_info', true, true],
     claude_model: ['#model_claude_select', 'claude_model', false, true],
     openrouter_model: ['#model_openrouter_select', 'openrouter_model', false, true],
     openrouter_use_fallback: ['#openrouter_use_fallback', 'openrouter_use_fallback', true, true],
@@ -657,6 +678,8 @@ const default_settings = {
     scenario_format: default_scenario_format,
     personality_format: default_personality_format,
     openai_model: 'gpt-5.6-terra',
+    chatgpt_subscription_model: 'gpt-6.2-sol',
+    chatgpt_subscription_split_world_info: true,
     opencode_model: '',
     opencode_endpoint: OPENCODE_ENDPOINT.ZEN,
     opencode_api_format: OPENCODE_API_FORMAT.OPENAI_COMPAT,
@@ -1567,25 +1590,18 @@ async function getPromptAssemblyExtensionPrompt(extensionPrompts, position, dept
  * @param cyclePrompt
  * @returns {Promise<number>} Number of raw chat records included in the prompt.
  */
-async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null, runtime = null) {
-    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
+/**
+ * Prepares, counts, and reserves mandatory chat-history framing prompts (`newMainChat`,
+ * `groupNudge`, `continueNudge`) so the complete mandatory token budget is known before
+ * packing dialogue examples or chat history.
+ */
+async function prepareChatHistoryMandatoryPrompts(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime) {
     const activePromptManager = assemblyRuntime.promptManager;
     const settings = assemblyRuntime.settings;
     const assemblyTokenHandler = assemblyRuntime.tokenHandler;
     const isGroup = assemblyRuntime.contextKind === 'chat' && (assemblyRuntime.macroContext
         ? assemblyRuntime.macroContext.settings.isGroup
         : Boolean(selected_group));
-
-    if (!prompts.has('chatHistory')) {
-        if (assemblyRuntime.contextKind === 'session') {
-            throw new Error('agent.session_history_prompt_missing: the Session preset must include chatHistory');
-        }
-        return 0;
-    }
-
-    let sourceCount = 0;
-
-    chatCompletion.add(new MessageCollection('chatHistory'), prompts.index('chatHistory'));
 
     const newChat = isGroup ? settings.new_group_chat_prompt : settings.new_chat_prompt;
     const newChatMessage = new Message('system', substitutePromptParams(newChat, {}, assemblyRuntime), 'newMainChat');
@@ -1619,7 +1635,6 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
         continueMessageCollection.add(Message.fromPrompt(preparedNudgePrompt));
     }
 
-    const lastChatPrompt = messages[messages.length - 1];
     const emptyUserMessage = new Message('user', settings.send_if_empty, 'emptyUserMessageReplacement');
     await Message.countAllAsync([
         newChatMessage,
@@ -1636,6 +1651,31 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
     if (continueMessageCollection) {
         chatCompletion.reserveBudget(continueMessageCollection);
     }
+
+    return { isGroup, newChatMessage, groupNudgeMessage, continueMessageCollection, emptyUserMessage };
+}
+
+async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null, runtime = null, preReservedMandatory = null, collapseWorldInfo = null) {
+    const assemblyRuntime = getPromptAssemblyRuntime(runtime);
+    const activePromptManager = assemblyRuntime.promptManager;
+    const settings = assemblyRuntime.settings;
+    const assemblyTokenHandler = assemblyRuntime.tokenHandler;
+
+    if (!prompts.has('chatHistory')) {
+        if (assemblyRuntime.contextKind === 'session') {
+            throw new Error('agent.session_history_prompt_missing: the Session preset must include chatHistory');
+        }
+        return 0;
+    }
+
+    let sourceCount = 0;
+
+    chatCompletion.add(new MessageCollection('chatHistory'), prompts.index('chatHistory'));
+
+    const { isGroup, newChatMessage, groupNudgeMessage, continueMessageCollection, emptyUserMessage } = preReservedMandatory
+        ?? await prepareChatHistoryMandatoryPrompts(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime);
+
+    const lastChatPrompt = messages[messages.length - 1];
 
     if (lastChatPrompt && lastChatPrompt.role === 'assistant' && settings.send_if_empty && chatCompletion.canAfford(emptyUserMessage)) {
         chatCompletion.insert(emptyUserMessage, 'chatHistory');
@@ -1684,6 +1724,16 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
     // Insert chat messages as long as there is budget available. They are counted a chunk at a time, each chunk twice
     // the last: a long history takes a few requests, and at most the last chunk is counted past the budget.
     const chatPool = [...messages].reverse();
+    // History is packed newest first. Keep the entire suffix through the real user
+    // input, including injected groups and tool calls that follow it.
+    const requiredUser = collapseWorldInfo && chatPool.find(item => !item.injected && item.role === 'user');
+    let needsUser = Boolean(requiredUser);
+    async function recoverHistoryBudget(group) {
+        if (!needsUser) return false;
+        await collapseWorldInfo();
+        if (!chatCompletion.canAffordAll(group)) throw new TokenBudgetExceededError('latest user input');
+        return true;
+    }
     let chunkSize = 12;
     for (let index = 0; index < chatPool.length;) {
         const chatPrompt = chatPool[index];
@@ -1709,7 +1759,7 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
                 return message;
             });
             await Message.countAllAsync(group, assemblyTokenHandler);
-            if (!chatCompletion.canAffordAll(group)) {
+            if (!chatCompletion.canAffordAll(group) && !await recoverHistoryBudget(group)) {
                 break;
             }
             for (const message of group) chatCompletion.insertAtStart(message, 'chatHistory');
@@ -1819,7 +1869,8 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
                     await inlineMediaAttachment(media);
                 }
             }
-            if (chatCompletion.canAffordAll([chatMessage, ...toolResultMessages])) {
+            const toolGroup = [chatMessage, ...toolResultMessages];
+            if (chatCompletion.canAffordAll(toolGroup) || await recoverHistoryBudget(toolGroup)) {
                 for (const resultMessage of toolResultMessages) {
                     chatCompletion.insertAtStart(resultMessage, 'chatHistory');
                 }
@@ -1888,7 +1939,8 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
                 chatMessage.native = promptSource.native;
             }
 
-            if (chatCompletion.canAfford(chatMessage)) {
+            if (chatCompletion.canAfford(chatMessage) || await recoverHistoryBudget([chatMessage])) {
+                if (promptSource === requiredUser) needsUser = false;
                 chatCompletion.insertAtStart(chatMessage, 'chatHistory');
                 sourceCount += promptSource.sourceCount ?? 0;
             } else {
@@ -1928,7 +1980,7 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
  * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
  * @param {Object[]} messageExamples - Array containing all message examples.
  */
-async function populateDialogueExamples(prompts, chatCompletion, messageExamples, runtime = null) {
+async function populateDialogueExamples(prompts, chatCompletion, messageExamples, runtime = null, onInsufficientBudget = null, pinnedHeader = null) {
     const assemblyRuntime = getPromptAssemblyRuntime(runtime);
     const settings = assemblyRuntime.settings;
     const assemblyTokenHandler = assemblyRuntime.tokenHandler;
@@ -1939,7 +1991,7 @@ async function populateDialogueExamples(prompts, chatCompletion, messageExamples
 
     chatCompletion.add(new MessageCollection('dialogueExamples'), prompts.index('dialogueExamples'));
     if (Array.isArray(messageExamples) && messageExamples.length) {
-        const newExampleChat = new Message('system', substitutePromptParams(settings.new_example_chat_prompt, {}, assemblyRuntime), 'newChat');
+        const newExampleChat = new Message('system', pinnedHeader ?? substitutePromptParams(settings.new_example_chat_prompt, {}, assemblyRuntime), 'newChat');
         const dialogues = messageExamples.map((dialogue, dialogueIndex) => dialogue.map((prompt, promptIndex) => {
             const chatMessage = new Message('system', prompt.content || '', `dialogueExamples ${dialogueIndex}-${promptIndex}`);
             chatMessage.name = prompt.name;
@@ -1949,7 +2001,9 @@ async function populateDialogueExamples(prompts, chatCompletion, messageExamples
 
         for (const chatMessages of dialogues) {
             if (!chatCompletion.canAffordAll([newExampleChat, ...chatMessages])) {
-                break;
+                if (typeof onInsufficientBudget !== 'function' || !(await onInsufficientBudget()) || !chatCompletion.canAffordAll([newExampleChat, ...chatMessages])) {
+                    break;
+                }
             }
 
             chatCompletion.insert(newExampleChat, 'dialogueExamples');
@@ -2129,7 +2183,7 @@ export function getPromptRole(role) {
  * @param {import('../script.js').QuietToolRequest|null} [options.quietToolRequest] One-shot tools and a literal control message.
  * @returns {Promise<[number, object|null, ToolSource[]]>} [chat record count, tool data, tool sources]
  */
-async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, extensionPrompts, attachWarning, agentMode = false, agentSystemPrompt = null, agentTaskPrompt = null, allowToolCalls = true, legacyMcpToolRound = null, quietToolRequest = null }, runtime = null) {
+async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, extensionPrompts, attachWarning, agentMode = false, agentSystemPrompt = null, agentTaskPrompt = null, allowToolCalls = true, legacyMcpToolRound = null, quietToolRequest = null, dynamicWorldInfoEntries = [] }, runtime = null) {
     const assemblyRuntime = getPromptAssemblyRuntime(runtime);
     const activePromptManager = assemblyRuntime.promptManager;
     const settings = assemblyRuntime.settings;
@@ -2288,22 +2342,209 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     // Add in-chat injections
     messages = await populationInjectionPrompts(absolutePrompts, messages, extensionPrompts ?? assemblyRuntime.extensionPrompts, assemblyRuntime);
 
-    // Decide whether dialogue examples should always be added
-    let chatSourceCount;
+    // Reserve relocated dynamic World Info together with chat-history mandatory framing
+    // (only when dynamic entries were actually relocated, keeping non-split/other-provider
+    // evaluation order identical to upstream).
+    const dynamicWorldInfoCollection = new MessageCollection('worldInfoDynamic');
+    const activeDynamicWorldInfoEntries = [];
+    if (Array.isArray(dynamicWorldInfoEntries) && dynamicWorldInfoEntries.length > 0) {
+        const preparedPairs = dynamicWorldInfoEntries
+            .map(entry => ({ entry, message: Message.fromPrompt(entry.dynamicPrompt) }))
+            .filter(({ message }) => message.isSendable());
+        if (preparedPairs.length > 0) {
+            await Message.countAllAsync(preparedPairs.map(({ message }) => message), assemblyTokenHandler);
+            for (const pair of preparedPairs) {
+                dynamicWorldInfoCollection.add(pair.message);
+                activeDynamicWorldInfoEntries.push(pair);
+            }
+            chatCompletion.reserveBudget(dynamicWorldInfoCollection);
+        }
+    }
+
     const pinExamples = assemblyRuntime.macroContext
         ? assemblyRuntime.macroContext.settings.pin_examples
         : power_user.pin_examples;
+    // Preserve pinned example macro order before costing mandatory history.
+    const pinnedHeader = activeDynamicWorldInfoEntries.length && pinExamples && prompts.has('dialogueExamples') && messageExamples?.length
+        ? substitutePromptParams(settings.new_example_chat_prompt, {}, assemblyRuntime)
+        : null;
+    const mandatoryChatPrompts = prompts.has('chatHistory') && activeDynamicWorldInfoEntries.length > 0
+        ? await prepareChatHistoryMandatoryPrompts(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime)
+        : null;
+
+    const protectInput = settings.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION
+        && (!type || ['normal', 'regenerate', 'swipe'].includes(type));
+    const collapseDynamicWorldInfoIfActive = async () => {
+        if (!activeDynamicWorldInfoEntries.length) {
+            return false;
+        }
+        await collapseDynamicWorldInfoIntoParents(
+            chatCompletion,
+            dynamicWorldInfoCollection,
+            activeDynamicWorldInfoEntries,
+            assemblyTokenHandler,
+        );
+        return true;
+    };
+
+    if (chatCompletion.tokenBudget < 0) {
+        await collapseDynamicWorldInfoIfActive();
+    }
+
     if (pinExamples) {
-        await populateDialogueExamples(prompts, chatCompletion, messageExamples, assemblyRuntime);
-        chatSourceCount = await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime);
-    } else {
-        chatSourceCount = await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime);
+        await populateDialogueExamples(prompts, chatCompletion, messageExamples, assemblyRuntime, collapseDynamicWorldInfoIfActive, pinnedHeader);
+    }
+    const chatSourceCount = await populateChatHistory(
+        messages, prompts, chatCompletion, type, cyclePrompt, assemblyRuntime, mandatoryChatPrompts,
+        protectInput ? collapseDynamicWorldInfoIfActive : null,
+    );
+    if (!pinExamples) {
         await populateDialogueExamples(prompts, chatCompletion, messageExamples, assemblyRuntime);
     }
+
+    insertDynamicWorldInfoMessages(chatCompletion, dynamicWorldInfoCollection);
 
     chatCompletion.freeBudget(controlPrompts);
     if (controlPrompts.collection.length) chatCompletion.add(controlPrompts);
     return [chatSourceCount, toolData, getToolSources(toolData, toolEntries, legacyMcpToolRound)];
+}
+
+/**
+ * Collapses already-expanded dynamic World Info entries back into their parent
+ * `worldInfoBefore` / `worldInfoAfter` collections in-place when split framing
+ * overhead pushes the complete mandatory budget below zero (no macro re-evaluation).
+ * @param {ChatCompletion} chatCompletion
+ * @param {MessageCollection} dynamicWorldInfoCollection
+ * @param {Array<{ entry: { parentIdentifier: string; role: string; unsplitContent: string }; message: Message }>} activeEntries
+ * @param {TokenHandler} assemblyTokenHandler
+ */
+async function collapseDynamicWorldInfoIntoParents(
+    chatCompletion,
+    dynamicWorldInfoCollection,
+    activeEntries,
+    assemblyTokenHandler,
+) {
+    chatCompletion.freeBudget(dynamicWorldInfoCollection);
+    dynamicWorldInfoCollection.collection = [];
+
+    const replacements = [];
+    for (const { entry } of activeEntries) {
+        if (entry.baselineCommit) {
+            entry.baselineCommit.state = entry.collapsedState;
+        }
+        if (!chatCompletion.has(entry.parentIdentifier)) {
+            continue;
+        }
+        const replacement = new Message(entry.role, entry.unsplitContent, entry.parentIdentifier);
+        replacements.push({ parentIdentifier: entry.parentIdentifier, message: replacement });
+    }
+
+    if (replacements.length > 0) {
+        await Message.countAllAsync(replacements.map(({ message }) => message), assemblyTokenHandler);
+        for (const { parentIdentifier, message } of replacements) {
+            const parentIndex = chatCompletion.findMessageIndex(parentIdentifier);
+            const parentCollection = chatCompletion.messages.collection[parentIndex];
+            const oldTokens = parentCollection.getTokens();
+            chatCompletion.increaseTokenBudgetBy(oldTokens);
+            parentCollection.collection = [message];
+            chatCompletion.decreaseTokenBudgetBy(message.getTokens());
+        }
+    }
+    activeEntries.length = 0;
+}
+
+/**
+ * Returns true if a single entry contains unbalanced `{{` / `}}` macro delimiters
+ * (which could span across adjacent entries and corrupt a sentinel-joined expansion).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function hasUnbalancedMacroDelimiters(text) {
+    const source = String(text ?? '');
+    let depth = 0;
+    for (let i = 0; i < source.length - 1; i++) {
+        if (source[i] === '{' && source[i + 1] === '{') {
+            depth += 1;
+            i += 1;
+        } else if (source[i] === '}' && source[i + 1] === '}') {
+            if (depth === 0) {
+                return true;
+            }
+            depth -= 1;
+            i += 1;
+        }
+    }
+    return depth !== 0;
+}
+
+/**
+ * Capture the same stable identity used by subscription routing. The caller
+ * owns completion: discarded previews and failed requests never publish a plan.
+ */
+export function beginWorldInfoBaselineTurn(type, depth = 0) {
+    const identity = currentWorldInfoIdentity();
+    if (!identity || type === 'quiet') return null;
+    const forward = depth === 0 && (!type || type === 'normal' || type === 'continue');
+    return { ...createWorldInfoBaselineTurn(identity.scope, forward), stableChatId: identity.stableChatId };
+}
+
+function currentWorldInfoIdentity() {
+    const chatId = getCurrentChatId();
+    if (!chatId) return null;
+    const id = selected_group ? chatId : chat_metadata?.integrity;
+    if (typeof id !== 'string' || !id.trim()) return null;
+    return { scope: JSON.stringify([selected_group ? 'group' : 'character', id]), stableChatId: id };
+}
+
+/**
+ * Returns true when ChatGPT Subscription static/dynamic World Info splitting is enabled
+ * and the current prompt collection has an enabled `chatHistory` anchor to place dynamic entries after.
+ * @param {Record<string, any>} settings
+ * @param {import('./world-info.js').WIStaticDynamicSplit | null | undefined} worldInfoSplit
+ * @param {import('./PromptManager.js').PromptCollection} prompts
+ * @param {PromptManager} activePromptManager
+ * @returns {boolean}
+ */
+function shouldSplitWorldInfoForPromptCaching(settings, worldInfoSplit, prompts, activePromptManager) {
+    return settings.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION
+        && Boolean(settings.chatgpt_subscription_split_world_info)
+        && Boolean(worldInfoSplit && typeof worldInfoSplit === 'object')
+        && prompts.has('chatHistory')
+        && !activePromptManager.isPromptDisabledForActiveCharacter('chatHistory');
+}
+
+/**
+ * Inserts relocated dynamic World Info messages at the end of `chatHistory` (before any
+ * trailing `groupNudge` and before `Post-History` / control prompts) after freeing reserved budget.
+ * @param {ChatCompletion} chatCompletion
+ * @param {MessageCollection} dynamicWorldInfoCollection
+ */
+function insertDynamicWorldInfoMessages(chatCompletion, dynamicWorldInfoCollection) {
+    if (!dynamicWorldInfoCollection.collection.length) {
+        return;
+    }
+
+    chatCompletion.freeBudget(dynamicWorldInfoCollection);
+    if (!chatCompletion.has('chatHistory')) {
+        chatCompletion.add(dynamicWorldInfoCollection);
+        return;
+    }
+
+    const chatHistoryIndex = chatCompletion.findMessageIndex('chatHistory');
+    const chatHistoryItems = chatCompletion.messages.collection[chatHistoryIndex]?.collection;
+    const hasTrailingGroupNudge = Array.isArray(chatHistoryItems)
+        && chatHistoryItems.length > 0
+        && chatHistoryItems[chatHistoryItems.length - 1]?.identifier === 'groupNudge';
+    let insertIndex = hasTrailingGroupNudge ? chatHistoryItems.length - 1 : null;
+
+    for (const message of dynamicWorldInfoCollection.collection) {
+        if (insertIndex !== null) {
+            chatCompletion.insert(message, 'chatHistory', insertIndex);
+            insertIndex += 1;
+        } else {
+            chatCompletion.insertAtEnd(message, 'chatHistory');
+        }
+    }
 }
 
 /**
@@ -2324,7 +2565,7 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
  * @param {string} options.type - The type of generation that triggered the prompt
  * @returns {Promise<Object>} prompts - The prepared and merged system and user-defined prompts.
  */
-async function preparePromptsForChatCompletion({ scenario, charPersonality, name2, worldInfoBefore, worldInfoAfter, charDescription, quietPrompt, bias, extensionPrompts, systemPromptOverride, jailbreakPromptOverride, type }, runtime = null) {
+async function preparePromptsForChatCompletion({ scenario, charPersonality, name2, worldInfoBefore, worldInfoAfter, worldInfoSplit = null, charDescription, quietPrompt, bias, extensionPrompts, systemPromptOverride, jailbreakPromptOverride, type, baselineTurn }, runtime = null) {
     const assemblyRuntime = getPromptAssemblyRuntime(runtime);
     const activePromptManager = assemblyRuntime.promptManager;
     const settings = assemblyRuntime.settings;
@@ -2444,20 +2685,118 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
 
     // This is the prompt order defined by the user
     const prompts = activePromptManager.getPromptCollection(type);
+    const canSplitWorldInfo = shouldSplitWorldInfoForPromptCaching(settings, worldInfoSplit, prompts, activePromptManager);
+    const chatHistoryIndex = canSplitWorldInfo ? prompts.index('chatHistory') : -1;
+    const wiFormatHasMacros = /\{\{|<(?:USER|CHAR|BOT|GROUP|CHARIFNOTGROUP)>/i.test(String(settings.wi_format ?? ''));
+    let volatileFormat = false;
+    if (canSplitWorldInfo && wiFormatHasMacros) {
+        // Use the same card and group as macro expansion, including frozen Agent requests.
+        const context = assemblyRuntime.macroContext;
+        const isGroup = context ? context.settings.isGroup : Boolean(selected_group);
+        const templates = context ? {
+            ...context.character,
+            system: context.character.charPrompt,
+            jailbreak: context.character.charInstruction,
+        } : getCharacterCardFieldsSource();
+        volatileFormat = hasTurnDependentMacro(settings.wi_format, isGroup, templates);
+    }
+    const advanceTailStreak = baselineTurn?.advanceTailStreak ?? false;
+    const splitEntriesByIdentifier = canSplitWorldInfo
+        ? new Map([
+            ['worldInfoBefore', Array.isArray(worldInfoSplit.beforeEntries) ? worldInfoSplit.beforeEntries : []],
+            ['worldInfoAfter', Array.isArray(worldInfoSplit.afterEntries) ? worldInfoSplit.afterEntries : []],
+        ])
+        : null;
+    const dynamicWorldInfoEntries = [];
+    const pendingBaselineCommits = [];
 
-    // Merge system prompts with prompt manager prompts
+    // Merge system prompts with prompt manager prompts in their canonical order so stateful
+    // macros across worldInfoBefore / worldInfoAfter evaluate identically to unsplit assembly.
     systemPrompts.forEach(prompt => {
         const collectionPrompt = prompts.get(prompt.identifier);
 
         // Apply system prompt role/depth overrides if they set in the prompt manager
         applyPromptManagerOverrides(prompt, collectionPrompt);
 
-        const newPrompt = activePromptManager.preparePrompt(prompt);
+        const orderedEntries = splitEntriesByIdentifier?.get(prompt.identifier);
         const markerIndex = prompts.index(prompt.identifier);
+        const isEligibleRelativeMarker = Boolean(orderedEntries)
+            && Boolean(collectionPrompt)
+            && markerIndex !== -1
+            && markerIndex < chatHistoryIndex
+            && !activePromptManager.isPromptDisabledForActiveCharacter(prompt.identifier)
+            && isPromptInjectionPosition(collectionPrompt, INJECTION_POSITION.RELATIVE);
+
+        const scopeKey = isEligibleRelativeMarker && baselineTurn
+            ? baselineTurn.scope + ':' + prompt.identifier
+            : null;
+        const previousBaseline = scopeKey ? getWorldInfoBaselineState(scopeKey) : null;
+
+        // Invalidate unsafe splits only when this assembly is committed.
+        const baselineCommit = scopeKey ? { scopeKey, state: null } : null;
+        if (baselineCommit) {
+            pendingBaselineCommits.push(baselineCommit);
+        }
+
+        let newPrompt;
+        // Extensions can replace the assembled WI without updating its entry metadata.
+        const markerText = prompt.identifier === 'worldInfoBefore' ? worldInfoBefore : worldInfoAfter;
+        if (!isEligibleRelativeMarker
+            || orderedEntries.map(entry => entry.text).join('\n') !== (markerText ?? '')
+            || orderedEntries.some(entry => hasUnbalancedMacroDelimiters(entry.text))) {
+            newPrompt = activePromptManager.preparePrompt(prompt);
+        } else {
+            // A macro-bearing wrapper is indivisible. Track the rendered marker so
+            // even callers passing raw macros evaluate both wrapper and entries once.
+            let expandedEntries;
+            const format = text => wiFormatHasMacros ? text : formatWorldInfo(text, { settings });
+            if (wiFormatHasMacros || !orderedEntries.length) {
+                newPrompt = activePromptManager.preparePrompt(prompt);
+                expandedEntries = newPrompt.content ? [{
+                    text: newPrompt.content,
+                    isStatic: orderedEntries.every(entry => entry.isStatic),
+                    isPerTurnVolatile: volatileFormat || orderedEntries.some(entry => entry.isPerTurnVolatile),
+                }] : [];
+            } else {
+                let sentinel = '\u001eTT_WI_SPLIT\u001f';
+                while (orderedEntries.some(entry => entry.text.includes(sentinel))) {
+                    sentinel += '_';
+                }
+                const joined = orderedEntries.map(entry => entry.text).join(sentinel);
+                newPrompt = activePromptManager.preparePrompt({ ...prompt, content: joined });
+                const parts = newPrompt.content.split(sentinel);
+                newPrompt.content = format(parts.join('\n'));
+                if (parts.length === orderedEntries.length) {
+                    expandedEntries = orderedEntries.map((entry, index) => ({ ...entry, text: parts[index] }));
+                }
+            }
+
+            if (expandedEntries) {
+                const plan = planWorldInfoBaselineSplit(previousBaseline, expandedEntries, { advanceTailStreak });
+                if (baselineCommit) {
+                    baselineCommit.state = plan.nextState;
+                }
+                const tail = format(plan.tailEntries.map(entry => entry.text).join('\n'));
+                if (tail) {
+                    dynamicWorldInfoEntries.push({
+                        parentIdentifier: prompt.identifier,
+                        markerIndex,
+                        role: newPrompt.role,
+                        dynamicPrompt: new Prompt({ ...prompt, identifier: prompt.identifier + 'Dynamic', content: tail }),
+                        unsplitContent: newPrompt.content,
+                        baselineCommit,
+                        collapsedState: planWorldInfoBaselineSplit(null, expandedEntries, { lockAll: true }).nextState,
+                    });
+                    newPrompt.content = format(plan.frontEntries.map(entry => entry.text).join('\n'));
+                }
+            }
+        }
 
         if (-1 !== markerIndex) prompts.collection[markerIndex] = newPrompt;
         else prompts.add(newPrompt);
     });
+
+    dynamicWorldInfoEntries.sort((a, b) => a.markerIndex - b.markerIndex);
 
     // Re-evaluate raw fields, never expanded macro results; {{original}} applies only to content.
     const applyCharacterOverride = (identifier, override) => {
@@ -2469,7 +2808,7 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
     applyCharacterOverride('main', systemPromptOverride);
     applyCharacterOverride('jailbreak', jailbreakPromptOverride);
 
-    return prompts;
+    return { prompts, dynamicWorldInfoEntries, pendingBaselineCommits };
 }
 
 /**
@@ -2494,6 +2833,7 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
  * @param {object[]} content.messages - An array of messages to be used as chat history.
  * @param {string[]} content.messageExamples - An array of messages to be used as dialogue examples.
  * @param {boolean} [content.allowToolCalls] Whether this request can register legacy frontend tools.
+ * @param {ReturnType<typeof beginWorldInfoBaselineTurn>} [content.baselineTurn] Pending plan owned by this generation.
  * @param {boolean} [content.agentMode] Skip legacy frontend tool state for Agent-owned tool loops.
  * @param {string|null} [content.agentSystemPrompt] Resolved Agent system prompt content.
  * @param {string|null} [content.agentTaskPrompt] Invocation task prompt content.
@@ -2509,6 +2849,7 @@ export async function prepareOpenAIMessages({
     scenario,
     worldInfoBefore,
     worldInfoAfter,
+    worldInfoSplit = null,
     bias,
     type,
     quietPrompt,
@@ -2525,6 +2866,7 @@ export async function prepareOpenAIMessages({
     allowToolCalls = true,
     legacyMcpToolRound = null,
     quietToolRequest = null,
+    baselineTurn = null,
 }, dryRun, runtime = null) {
     const assemblyRuntime = runtime
         ? getPromptAssemblyRuntime({
@@ -2559,14 +2901,20 @@ export async function prepareOpenAIMessages({
     let chatCandidateCount = 0;
     let assemblyError = null;
 
+    // Direct UI previews can read the current baseline. Detached assemblies
+    // only receive a turn explicitly from the originating generation.
+    if (!runtime && dryRun && !baselineTurn) baselineTurn = beginWorldInfoBaselineTurn(type);
+    if (baselineTurn) baselineTurn.pending = [];
     try {
         // Merge markers and ordered user prompts with system prompts
-        const prompts = await preparePromptsForChatCompletion({
+        const { prompts, dynamicWorldInfoEntries, pendingBaselineCommits } = await preparePromptsForChatCompletion({
             scenario,
             charPersonality,
             name2,
             worldInfoBefore,
             worldInfoAfter,
+            worldInfoSplit,
+            baselineTurn,
             charDescription,
             quietPrompt,
             bias,
@@ -2585,7 +2933,8 @@ export async function prepareOpenAIMessages({
 
         chatCandidateCount = messages.reduce((count, message) => count + (message.sourceCount ?? 0), 0);
         // Fill the chat completion with as much context as the budget allows
-        [chatSourceCount, toolData, toolSources] = await populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, extensionPrompts, attachWarning, agentMode, agentSystemPrompt, agentTaskPrompt, allowToolCalls, legacyMcpToolRound, quietToolRequest }, assemblyRuntime);
+        [chatSourceCount, toolData, toolSources] = await populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, extensionPrompts, attachWarning, agentMode, agentSystemPrompt, agentTaskPrompt, allowToolCalls, legacyMcpToolRound, quietToolRequest, dynamicWorldInfoEntries }, assemblyRuntime);
+        if (baselineTurn) baselineTurn.pending = pendingBaselineCommits;
     } catch (error) {
         if (error instanceof TokenBudgetExceededError) {
             assemblyRuntime.showToasts && toastr.error(t`Mandatory prompts exceed the context size.`);
@@ -2605,7 +2954,7 @@ export async function prepareOpenAIMessages({
             chatCompletion.log(error.stack);
             chatCompletion.log('----------------------------------------------------');
         }
-        if (agentMode || quietToolRequest || error instanceof PromptEntryError) {
+        if (!dryRun || agentMode || quietToolRequest || error instanceof PromptEntryError) {
             throw error;
         }
         assemblyError = activePromptManager.error ?? (error instanceof Error ? error.message : String(error));
@@ -2636,9 +2985,6 @@ export async function prepareOpenAIMessages({
     if (assemblyRuntime.emitPromptReady) {
         const eventData = { chat, dryRun };
         await eventSource.emit(event_types.CHAT_COMPLETION_PROMPT_READY, eventData);
-    }
-
-    if (assemblyRuntime.emitPromptReady) {
         openai_messages_count = chatSourceCount;
     }
 
@@ -2740,6 +3086,7 @@ export function createAgentPromptSnapshot(payload, { settings, contextPolicy, wo
  *   agentSystemPrompt?: string | null;
  *   agentTaskPrompt?: string | null;
  *   contextKind?: 'chat' | 'session';
+ *   baselineTurn?: ReturnType<typeof beginWorldInfoBaselineTurn>;
  * }} [options]
  */
 export async function assembleOpenAIChatCompletionPrompt({
@@ -2753,6 +3100,7 @@ export async function assembleOpenAIChatCompletionPrompt({
     agentSystemPrompt = null,
     agentTaskPrompt = null,
     contextKind = 'chat',
+    baselineTurn = null,
 } = {}) {
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
         throw new Error('prompt_assembly.settings_required: Prompt assembly requires chat-completion settings');
@@ -2788,6 +3136,7 @@ export async function assembleOpenAIChatCompletionPrompt({
 
     const [messages, tokenCounts, toolData] = await prepareOpenAIMessages({
         ...promptInputs,
+        baselineTurn,
         type: normalizedGenerationType,
         agentMode,
         agentSystemPrompt,
@@ -2937,6 +3286,8 @@ export function getChatCompletionModel(settings = null) {
             return settings.claude_model;
         case chat_completion_sources.OPENAI:
             return settings.openai_model;
+        case chat_completion_sources.CHATGPT_SUBSCRIPTION:
+            return settings.chatgpt_subscription_model;
         case chat_completion_sources.OPENCODE:
             return settings.opencode_model;
         case chat_completion_sources.MAKERSUITE:
@@ -3561,6 +3912,28 @@ function saveModelList(data) {
             );
             setModelSelectValue(chat_completion_sources.OPENAI, model);
         }
+    }
+
+    if (oai_settings.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION) {
+        if (Array.isArray(model_list) && model_list.length > 0) {
+            const $select = $('#model_chatgpt_subscription_select');
+            $select.empty();
+            model_list.forEach((model) => {
+                $select.append(
+                    $('<option>', {
+                        value: model.id,
+                        text: model.id,
+                    }));
+            });
+            oai_settings.chatgpt_subscription_model = chooseModelOrCurrentCustom(
+                chat_completion_sources.CHATGPT_SUBSCRIPTION,
+                model_list.map(model => model.id),
+                oai_settings.chatgpt_subscription_model,
+                default_settings.chatgpt_subscription_model,
+            );
+            setModelSelectValue(chat_completion_sources.CHATGPT_SUBSCRIPTION, oai_settings.chatgpt_subscription_model);
+        }
+        void refreshChatGptSubscriptionUi();
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.OPENCODE) {
@@ -4290,6 +4663,7 @@ function getReasoningEffort(settings = null, model = null) {
     // These sources expect the effort as string.
     const reasoningEffortSources = [
         chat_completion_sources.OPENAI,
+        chat_completion_sources.CHATGPT_SUBSCRIPTION,
         chat_completion_sources.AZURE_OPENAI,
         chat_completion_sources.DEEPSEEK,
         chat_completion_sources.XAI,
@@ -4310,7 +4684,7 @@ function getReasoningEffort(settings = null, model = null) {
     }
 
     function resolveReasoningEffort() {
-        if ([chat_completion_sources.OPENAI, chat_completion_sources.OPENROUTER, chat_completion_sources.MOONSHOT, chat_completion_sources.XAI, chat_completion_sources.DEEPSEEK].includes(settings.chat_completion_source)) {
+        if ([chat_completion_sources.OPENAI, chat_completion_sources.CHATGPT_SUBSCRIPTION, chat_completion_sources.OPENROUTER, chat_completion_sources.MOONSHOT, chat_completion_sources.XAI, chat_completion_sources.DEEPSEEK].includes(settings.chat_completion_source)) {
             return settings.reasoning_effort === reasoning_effort_types.auto
                 ? undefined
                 : settings.reasoning_effort;
@@ -4441,6 +4815,7 @@ export async function createGenerationParameters(settings, model, type, messages
     // "OpenAI-like" sources
     const gptSources = [
         chat_completion_sources.OPENAI,
+        chat_completion_sources.CHATGPT_SUBSCRIPTION,
         chat_completion_sources.AZURE_OPENAI,
         chat_completion_sources.OPENROUTER,
     ];
@@ -4865,6 +5240,16 @@ export function createCurrentGenerationParameters(type, messages, { jsonSchema =
 }
 
 /**
+ * Check identity after asynchronous extension hooks, before dispatch.
+ * @param {object} payload
+ * @param {ReturnType<typeof beginWorldInfoBaselineTurn>} turn
+ */
+export function assertSubscriptionChat(payload, turn) {
+    if (!turn || payload.chat_completion_source !== chat_completion_sources.CHATGPT_SUBSCRIPTION) return;
+    if (turn.scope !== currentWorldInfoIdentity()?.scope) throw new Error('Chat changed during subscription prompt assembly');
+}
+
+/**
  * Send a chat completion request to backend
  * @param {string} type Request type (impersonate, quiet, continue, etc)
  * @param {ChatCompletionMessage[]} messages Array of chat completion messages
@@ -4873,7 +5258,7 @@ export function createCurrentGenerationParameters(type, messages, { jsonSchema =
  * @returns {Promise<unknown>}
  * @throws {Error}
  */
-async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, allowToolCalls = true, toolData = undefined, legacyMcpToolRound = null } = {}) {
+async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, allowToolCalls = true, toolData = undefined, legacyMcpToolRound = null, baselineTurn = null } = {}) {
     // Provide default abort signal
     if (!signal) {
         signal = new AbortController().signal;
@@ -4884,6 +5269,10 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, al
         await validateReverseProxy();
     }
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
+    assertSubscriptionChat(generate_data, baselineTurn);
+    if (baselineTurn && generate_data.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION) {
+        generate_data._tauritavern_stable_chat_id = baselineTurn.stableChatId;
+    }
     legacyMcpToolRound?.finalizeAdvertisedTools(generate_data);
     const requestContext = getChatCompletionRequestContext(generate_data);
     const isClaudeMessagesRequest = usesClaudeMessagesSemantics(generate_data, requestContext.model);
@@ -5101,7 +5490,7 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, mo
             }
         });
         return data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-    } else if ([chat_completion_sources.OPENAI, chat_completion_sources.OPENCODE, chat_completion_sources.CUSTOM, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.MOONSHOT, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.ZAI, chat_completion_sources.MINIMAX, chat_completion_sources.SILICONFLOW, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI, chat_completion_sources.FIREWORKS].includes(chat_completion_source)) {
+    } else if ([chat_completion_sources.OPENAI, chat_completion_sources.CHATGPT_SUBSCRIPTION, chat_completion_sources.OPENCODE, chat_completion_sources.CUSTOM, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.MOONSHOT, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.ZAI, chat_completion_sources.MINIMAX, chat_completion_sources.SILICONFLOW, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI, chat_completion_sources.FIREWORKS].includes(chat_completion_source)) {
         if (show_thoughts) {
             state.reasoning +=
                 data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content ??
@@ -5320,7 +5709,7 @@ class IdentifierNotFoundError extends Error {
 // Thrown by ChatCompletion when the token budget is unexpectedly exceeded
 class TokenBudgetExceededError extends Error {
     constructor(identifier = '') {
-        super(`Token budged exceeded. Message: ${identifier}`);
+        super(`Token budget exceeded. Message: ${identifier}`);
         this.name = 'TokenBudgetExceeded';
     }
 }
@@ -5844,7 +6233,14 @@ export class ChatCompletion {
      * @returns {Promise<void>}
      */
     async squashSystemMessages(messageTokenHandler = tokenHandler) {
-        const excludeList = ['newMainChat', 'newChat', 'groupNudge', AGENT_SYSTEM_PROMPT_IDENTIFIER];
+        const excludeList = [
+            'newMainChat',
+            'newChat',
+            'groupNudge',
+            'worldInfoBeforeDynamic',
+            'worldInfoAfterDynamic',
+            AGENT_SYSTEM_PROMPT_IDENTIFIER,
+        ];
 
         let lastMessage = null;
         let squashedMessages = [];
@@ -6557,15 +6953,22 @@ async function getStatusOpen() {
         return resultCheckStatus();
     }
 
-    let data = {
-        reverse_proxy: oai_settings.reverse_proxy,
-        proxy_password: oai_settings.proxy_password,
-        chat_completion_source: oai_settings.chat_completion_source,
-    };
-    const secretKey = resolveSecretKey();
-    const activeSecret = Array.isArray(secret_state[secretKey]) ? secret_state[secretKey].find(secret => secret.active) : null;
-    if (activeSecret) {
-        data.secret_id = activeSecret.id;
+    const isChatGptSubscription = oai_settings.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION;
+    let data = isChatGptSubscription
+        ? {
+            chat_completion_source: oai_settings.chat_completion_source,
+        }
+        : {
+            reverse_proxy: oai_settings.reverse_proxy,
+            proxy_password: oai_settings.proxy_password,
+            chat_completion_source: oai_settings.chat_completion_source,
+        };
+    if (!isChatGptSubscription) {
+        const secretKey = resolveSecretKey();
+        const activeSecret = Array.isArray(secret_state[secretKey]) ? secret_state[secretKey].find(secret => secret.active) : null;
+        if (activeSecret) {
+            data.secret_id = activeSecret.id;
+        }
     }
 
     const validateProxySources = [
@@ -7634,6 +8037,11 @@ async function onModelChange() {
         oai_settings.openai_model = value;
     }
 
+    if ($(this).is('#model_chatgpt_subscription_select')) {
+        console.log('ChatGPT Subscription model changed to', value);
+        oai_settings.chatgpt_subscription_model = value;
+    }
+
     if ($(this).is('#model_opencode_select')) {
         if (!value) {
             console.debug('Null OpenCode model selected. Ignoring.');
@@ -7911,7 +8319,7 @@ async function onModelChange() {
         $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
     }
 
-    if ([chat_completion_sources.AZURE_OPENAI, chat_completion_sources.OPENAI].includes(oai_settings.chat_completion_source)) {
+    if ([chat_completion_sources.AZURE_OPENAI, chat_completion_sources.OPENAI, chat_completion_sources.CHATGPT_SUBSCRIPTION].includes(oai_settings.chat_completion_source)) {
         $('#openai_max_context').attr('max', getMaxContextOpenAI(value));
         oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8326,6 +8734,15 @@ async function onConnectButtonClick(e) {
             }
         }
 
+        if (oai_settings.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION) {
+            const siwcStatus = await fetchChatGptSubscriptionStatus();
+            if (!isChatGptSubscriptionReady(siwcStatus)) {
+                toastr.error(t`Please sign in with ChatGPT first before connecting.`);
+                void refreshChatGptSubscriptionUi();
+                return;
+            }
+        }
+
         // Other generic configs
         const config = apiSourceConfig[oai_settings.chat_completion_source];
         if (config) {
@@ -8363,6 +8780,11 @@ function toggleChatCompletionForms() {
         else {
             $('#model_openai_select').trigger('change');
         }
+    }
+    else if (oai_settings.chat_completion_source == chat_completion_sources.CHATGPT_SUBSCRIPTION) {
+        $('#model_chatgpt_subscription_select').trigger('change');
+        renderChatGptSubscriptionUiSync();
+        void refreshChatGptSubscriptionUi();
     }
     else if (oai_settings.chat_completion_source == chat_completion_sources.MAKERSUITE) {
         $('#model_google_select').trigger('change');
@@ -8601,10 +9023,13 @@ export function isImageInliningSupported(settings = oai_settings) {
 
     switch (settings.chat_completion_source) {
         case chat_completion_sources.OPENAI:
+        case chat_completion_sources.CHATGPT_SUBSCRIPTION:
         case chat_completion_sources.AZURE_OPENAI: {
             const modelToCheck = settings.chat_completion_source === chat_completion_sources.AZURE_OPENAI
                 ? settings.azure_openai_model
-                : settings.openai_model;
+                : settings.chat_completion_source === chat_completion_sources.CHATGPT_SUBSCRIPTION
+                    ? settings.chatgpt_subscription_model
+                    : settings.openai_model;
             return visionSupportedModels.some(model =>
                 modelToCheck.includes(model)
                 && ['gpt-4-turbo-preview', 'o1-mini', 'o3-mini'].some(x => !modelToCheck.includes(x)),
@@ -9705,6 +10130,30 @@ export function initOpenAI() {
     $('#api_button_openai').on('click', onConnectButtonClick);
     $('#openai_reverse_proxy').on('input', onReverseProxyInput);
     $('#model_openai_select').on('change', onModelChange);
+    $('#model_chatgpt_subscription_select').on('change', onModelChange);
+    initChatGptSubscriptionUi({
+        onConnected: async () => {
+            startStatusLoading();
+            saveSettingsDebounced();
+            await getStatusOpen();
+        },
+        onSignedOut: () => {
+            setOnlineStatus('no_connection');
+            resultCheckStatus();
+        },
+    });
+    const syncChatGptSubscriptionSplitWorldInfoControl = () => {
+        $('#chatgpt_subscription_split_world_info').prop('checked', Boolean(oai_settings.chatgpt_subscription_split_world_info));
+    };
+    $('#openai_api, #chatgpt_subscription_form').on('tt:subtree-restored', syncChatGptSubscriptionSplitWorldInfoControl);
+    $('#chatgpt_subscription_form').on('input', '#chatgpt_subscription_split_world_info', function () {
+        oai_settings.chatgpt_subscription_split_world_info = !!$(this).prop('checked');
+        if (!oai_settings.chatgpt_subscription_split_world_info) {
+            resetWorldInfoBaselines();
+        }
+        saveSettingsDebounced();
+    });
+    syncChatGptSubscriptionSplitWorldInfoControl();
     $('#model_opencode_select').on('change', onModelChange);
     $('#model_claude_select').on('change', onModelChange);
     $('#model_google_select').on('change', onModelChange);

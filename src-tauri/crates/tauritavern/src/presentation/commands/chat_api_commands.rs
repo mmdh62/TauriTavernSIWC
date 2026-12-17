@@ -44,20 +44,14 @@ pub async fn get_character_chat_integrity(
     file_name: String,
     app_state: State<'_, Arc<AppState>>,
 ) -> Result<Option<String>, CommandError> {
-    log_command(format!(
-        "get_character_chat_integrity {}/{}",
-        character_name, file_name
-    ));
+    log_command("get_character_chat_integrity");
 
     app_state
         .services
         .chat_service
         .get_character_chat_integrity(&character_name, &file_name)
         .await
-        .map_err(map_command_error(format!(
-            "Failed to get chat identity {}/{}",
-            character_name, file_name
-        )))
+        .map_err(map_command_error("Failed to get chat identity"))
 }
 
 #[tauri::command]

@@ -17,12 +17,6 @@ import { extractErrorText, toUserFacingErrorText } from '../../util/user-facing-
 import { getActiveIosPolicyCapabilities } from '../../tauritavern/ios-policy.js';
 
 const MODULE_NAME = 'tauritavern-version';
-const LINKS = Object.freeze({
-    authorName: 'Darkatse',
-    repositoryUrl: 'https://github.com/Darkatse/TauriTavern',
-    discordUrl: 'https://discord.gg/hn57aFGe8h',
-    telegramUrl: 'https://t.me/TauriTavern',
-});
 
 const UNKNOWN_VALUE = 'UNKNOWN';
 
@@ -105,6 +99,7 @@ function buildVersionInfo(payload = null) {
         gitInfo,
         gitRevision,
         defaultUpdateChannel,
+        releaseRepository: payload?.releaseRepository || null,
     };
 }
 
@@ -386,7 +381,7 @@ function buildStartupUpdatePopupContent(result) {
     title.className = 'ttv-update-popup-title';
     title.textContent = localizeTemplate(
         'ttv_version.popup_title',
-        'TauriTavern update available: ${0}',
+        'TauriTavernSIWC update available: ${0}',
         releaseLabel,
     );
     header.appendChild(title);
@@ -395,7 +390,7 @@ function buildStartupUpdatePopupContent(result) {
     meta.className = 'ttv-update-popup-meta';
     meta.textContent = result.channel === 'canary'
         ? localize('ttv_version.canary_channel', 'Canary channel')
-        : `TauriTavern ${result.current_version}  \u2192  ${release.version}`;
+        : `TauriTavernSIWC ${result.current_version}  \u2192  ${release.version}`;
     header.appendChild(meta);
 
     const note = document.createElement('p');
@@ -438,6 +433,7 @@ async function runStartupUpdateCheck() {
         return;
     }
 
+    if (!(await resolveVersionInfo()).releaseRepository) return;
     if (startupUpdateCheckPromise) {
         return startupUpdateCheckPromise;
     }
@@ -625,8 +621,14 @@ jQuery(async () => {
         return;
     }
 
-    const html = await renderExtensionTemplateAsync(MODULE_NAME, 'settings', LINKS);
+    const versionInfo = await resolveVersionInfo();
+    const repo = versionInfo.releaseRepository;
+    const html = await renderExtensionTemplateAsync(MODULE_NAME, 'settings', {
+        authorName: 'TauriTavernSIWC · upstream: Darkatse',
+        repositoryUrl: repo ? 'https://github.com/' + repo : '',
+    });
     container.append(html);
+    if (!repo) container.find('.ttv-links').remove();
     $('#tauritavern_export_debug_bundle').on('click', () => void onExportDebugBundleClick());
 
     const aboutCaps = resolveIosAboutCapabilities();
@@ -639,8 +641,8 @@ jQuery(async () => {
     }
 
     const updateCaps = resolveIosUpdateCapabilities();
-    const manualCheckAllowed = updateCaps?.manual_check !== false;
-    const startupCheckAllowed = updateCaps?.startup_check !== false;
+    const manualCheckAllowed = Boolean(repo) && updateCaps?.manual_check !== false;
+    const startupCheckAllowed = Boolean(repo) && updateCaps?.startup_check !== false;
     if (!startupCheckAllowed) {
         const updatePopupRow = document.getElementById('ttv-update-popup-row');
         if (!(updatePopupRow instanceof HTMLElement)) {
@@ -663,19 +665,7 @@ jQuery(async () => {
         if (!(compatRow instanceof HTMLElement)) {
             throw new Error('[TauriTavern][iOSPolicy] ttv-compat-row not found');
         }
-        compatRow.hidden = true;
-
-        const discordLink = document.getElementById('ttv-discord-link');
-        if (!(discordLink instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] ttv-discord-link not found');
-        }
-        discordLink.hidden = true;
-
-        const telegramLink = document.getElementById('ttv-telegram-link');
-        if (!(telegramLink instanceof HTMLElement)) {
-            throw new Error('[TauriTavern][iOSPolicy] ttv-telegram-link not found');
-        }
-        telegramLink.hidden = true;
+        compatRow.hidden = updateCaps?.manual_check === false;
     } else {
         $('#tauritavern_check_update').on('click', onCheckUpdateClick);
     }
@@ -689,10 +679,7 @@ jQuery(async () => {
     $('#tauritavern_update_dismiss').on('click', hideUpdateResult);
     container.on('click', 'a[target="_blank"]', onExternalLinkClick);
 
-    const [versionInfo, settings] = await Promise.all([
-        resolveVersionInfo(),
-        getTauriTavernSettingsState(),
-    ]);
+    const settings = await getTauriTavernSettingsState();
     renderVersionInfo(versionInfo);
     if (manualCheckAllowed) {
         renderChannel(settings?.updates?.channel || versionInfo.defaultUpdateChannel);

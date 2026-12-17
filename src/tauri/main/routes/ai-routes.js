@@ -16,6 +16,7 @@ function getCompletionModel(payload) {
     const candidates = [
         payload.model,
         payload.openai_model,
+        payload.chatgpt_subscription_model,
         payload.custom_model,
         payload.claude_model,
         payload.google_model,

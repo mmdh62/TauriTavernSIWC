@@ -2,7 +2,7 @@
 <html>
 
 <head>
-    <title>TauriTavern</title>
+    <title>TauriTavernSIWC</title>
     <base href="/">
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, viewport-fit=cover, initial-scale=1, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content">
@@ -2259,7 +2259,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                                             </strong>
                                         </div>
                                     </div>
-                                    <div id="openai_reasoning_effort_block" class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,opencode,custom,claude,aws_bedrock,xai,makersuite,vertexai,aimlapi,openrouter,moonshot,pollinations,perplexity,cometapi,electronhub,azure_openai,chutes,nanogpt,deepseek,zai,minimax,fireworks">
+                                    <div id="openai_reasoning_effort_block" class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,chatgpt_subscription,opencode,custom,claude,aws_bedrock,xai,makersuite,vertexai,aimlapi,openrouter,moonshot,pollinations,perplexity,cometapi,electronhub,azure_openai,chutes,nanogpt,deepseek,zai,minimax,fireworks">
                                         <div class="flex-container oneline-dropdown" title="Constrains effort on reasoning for reasoning models.&#10;Reducing reasoning effort can result in faster responses and fewer tokens used on reasoning in a response." data-i18n="[title]Constrains effort on reasoning for reasoning models.">
                                             <label for="openai_reasoning_effort">
                                                 <span data-i18n="Reasoning Effort" id="openai_reasoning_effort_label">Reasoning Effort</span>
@@ -2274,6 +2274,9 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                                                 <option data-i18n="openai_reasoning_effort_xhigh" value="xhigh">XHigh</option>
                                                 <option data-i18n="openai_reasoning_effort_maximum" value="max">Maximum</option>
                                             </select>
+                                            <div class="toggle-description justifyLeft marginBot5" data-source="chatgpt_subscription" data-i18n="Auto uses the model default. Minimum turns reasoning off (none) on supported models such as GPT-6.1 Terra, and requests low effort on models such as GPT-6.2 Sol.">
+                                                Auto uses the model default. Minimum turns reasoning off (none) on supported models such as GPT-6.1 Terra, and requests low effort on models such as GPT-6.2 Sol.
+                                            </div>
                                             <div class="toggle-description justifyLeft marginBot5" data-source="openai,custom,xai,aimlapi,openrouter,pollinations,perplexity,cometapi,electronhub,azure_openai,chutes,fireworks" data-i18n="Reasoning effort is ordered High, XHigh, Maximum. Provider adapters map these project levels to the nearest supported upstream value. Auto does not send an effort level.">
                                                 Reasoning effort is ordered High, XHigh, Maximum. Provider adapters map these project levels to the nearest supported upstream value. Auto does not send an effort level.
                                             </div>
@@ -3019,6 +3022,7 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                         <select id="chat_completion_source" aria-labelledby="chat_completion_source_label">
                             <optgroup>
                                 <option value="openai">OpenAI</option>
+                                <option value="chatgpt_subscription" data-i18n="ChatGPT Subscription">ChatGPT Subscription</option>
                                 <option value="custom" data-i18n="Custom (OpenAI-compatible)">Custom (OpenAI-compatible)</option>
                                 <option value="custom_openai_responses" data-i18n="Custom (OpenAI Responses)">Custom (OpenAI Responses)</option>
                                 <option value="custom_claude_messages" data-i18n="Custom (Claude Messages)">Custom (Claude Messages)</option>
@@ -3289,6 +3293,52 @@ Using a draft model is preferred. Speculative ngram is not as effective." id="sp
                                 <label for="openai_show_external_models" class="checkbox_label">
                                     <input id="openai_show_external_models" type="checkbox" />
                                     <span data-i18n="Show External models (provided by API)">Show "External" models (provided by API)</span>
+                                </label>
+                            </div>
+                        </form>
+                        <form id="chatgpt_subscription_form" data-source="chatgpt_subscription" action="javascript:void(null);" method="post" enctype="multipart/form-data">
+                            <h4><span data-i18n="ChatGPT Subscription" id="chatgpt_subscription_label">ChatGPT Subscription</span></h4>
+                            <div class="neutral_warning marginBot5" data-i18n="Credentials stay on this device (iOS Keychain or session memory).">
+                                Credentials stay on this device (iOS Keychain or session memory).
+                            </div>
+                            <div class="notes marginBot5" data-i18n="Account binding lasts until sign-out. A device ID may remain. Delete chats and logs separately. Extensions may send data to other services.">Account binding lasts until sign-out. A device ID may remain. Delete chats and logs separately. Extensions may send data to other services.</div>
+                            <div id="chatgpt_subscription_status_box" class="flex-container flexFlowColumn flexGap5 marginBot5">
+                                <div class="flex-container alignItemsCenter flexGap5">
+                                    <strong id="chatgpt_subscription_status_badge" data-i18n="Not signed in">Not signed in</strong>
+                                </div>
+                                <div id="chatgpt_subscription_status_detail" data-i18n="Sign in with ChatGPT to load available models and start chatting." class="notes" style="white-space: pre-line;">
+                                    Sign in with ChatGPT to load available models and start chatting.
+                                </div>
+                            </div>
+                            <div class="flex-container flexFlowColumn flexGap5 marginBot5">
+                                <button id="chatgpt_subscription_sign_in_btn" type="button" class="menu_button">
+                                    <i class="fa-solid fa-right-to-bracket"></i>
+                                    <span data-i18n="Continue with ChatGPT">Continue with ChatGPT</span>
+                                </button>
+                                <button id="chatgpt_subscription_reauth_btn" type="button" class="menu_button displayNone">
+                                    <i class="fa-solid fa-rotate-right"></i>
+                                    <span data-i18n="Re-authorize (Enable Plan Permission)">Re-authorize (Enable Plan Permission)</span>
+                                </button>
+                                <button id="chatgpt_subscription_sign_out_btn" type="button" class="menu_button" disabled>
+                                    <i class="fa-solid fa-right-from-bracket"></i>
+                                    <span data-i18n="Sign out & Revoke">Sign out &amp; Revoke</span>
+                                </button>
+                            </div>
+                            <div>
+                                <h4><span data-i18n="ChatGPT Subscription Model" id="model_chatgpt_subscription_select_label">ChatGPT Subscription Model</span></h4>
+                                <select id="model_chatgpt_subscription_select" aria-labelledby="model_chatgpt_subscription_select_label">
+                                    <option value="gpt-6.2-sol">gpt-6.2-sol</option>
+                                    <option value="gpt-6.2-astra">gpt-6.2-astra</option>
+                                    <option value="gpt-6.1-terra">gpt-6.1-terra</option>
+                                    <option value="gpt-6-sol">gpt-6-sol</option>
+                                    <option value="gpt-5.6-sol">gpt-5.6-sol</option>
+                                    <option value="gpt-5.6-terra">gpt-5.6-terra</option>
+                                </select>
+                            </div>
+                            <div class="marginTop5">
+                                <label class="checkbox_label" for="chatgpt_subscription_split_world_info" title="Keep stable World Info before chat history and place new or frequently changing entries after it to improve prompt caching." data-i18n="[title]Keep stable World Info before chat history and place new or frequently changing entries after it to improve prompt caching.">
+                                    <input id="chatgpt_subscription_split_world_info" type="checkbox" />
+                                    <span data-i18n="Split static/dynamic World Info for prompt caching">Split static/dynamic World Info for prompt caching</span>
                                 </label>
                             </div>
                         </form>

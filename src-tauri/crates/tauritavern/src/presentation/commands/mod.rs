@@ -52,6 +52,7 @@ pub mod safe_mode_commands;
 pub mod searxng_search_commands;
 pub mod secret_commands;
 pub mod settings_commands;
+pub mod siwc_commands;
 pub mod skill_commands;
 pub mod sprite_commands;
 pub mod stable_diffusion_commands;

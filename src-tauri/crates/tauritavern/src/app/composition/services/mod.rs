@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 use crate::app::{AppServices, StartupProfile};
 use tt_adapter_external_import::{HttpExternalImportDownloader, SiteImportContentResolver};
 use tt_adapter_mcp::RmcpMcpGateway;
+use tt_adapter_provider_http::HttpSiwcGateway;
 use tt_adapter_storage_core::file_system::DataDirectory;
 use tt_adapter_storage_userdata::PngCharacterCardEmbedder;
 use tt_adapter_triviumdb::TriviumDatabaseBackend;
@@ -42,6 +43,7 @@ use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::{RequestProxyRuntime, SettingsService};
+use tt_application::services::siwc_service::SiwcService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::stable_diffusion_service::StableDiffusionService;
@@ -137,6 +139,18 @@ pub(super) async fn build(
         ImportSourceAccessService::initialize(repositories.import_source_grant_repository.clone())
             .await,
     );
+    let siwc_gateway = Arc::new(HttpSiwcGateway::new(http_client_pool.clone()));
+    let siwc_credential_store: Arc<dyn tt_ports::siwc::SiwcCredentialStore> = {
+        #[cfg(target_os = "ios")]
+        {
+            Arc::new(crate::platform::ios_keychain_siwc::IosKeychainSiwcStore::new()?)
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Arc::new(tt_ports::siwc::InMemorySiwcCredentialStore::default())
+        }
+    };
+    let siwc_service = Arc::new(SiwcService::new(siwc_gateway, siwc_credential_store));
     let mcp_gateway = Arc::new(RmcpMcpGateway::new(http_client_pool));
     let mcp_service = Arc::new(McpService::new(
         repositories.mcp_server_repository.clone(),
@@ -147,14 +161,17 @@ pub(super) async fn build(
         environment.generation_background_runtime.clone(),
         tauritavern_settings.generation_notifications_enabled,
     ));
-    let chat_completion_service = Arc::new(ChatCompletionService::new(
-        repositories.chat_completion_repository.clone(),
-        repositories.secret_repository.clone(),
-        repositories.settings_repository.clone(),
-        repositories.prompt_cache_repository.clone(),
-        generation_runtime.clone(),
-        ios_policy.clone(),
-    ));
+    let chat_completion_service = Arc::new(
+        ChatCompletionService::new(
+            repositories.chat_completion_repository.clone(),
+            repositories.secret_repository.clone(),
+            repositories.settings_repository.clone(),
+            repositories.prompt_cache_repository.clone(),
+            generation_runtime.clone(),
+            ios_policy.clone(),
+        )
+        .with_siwc_service(siwc_service.clone()),
+    );
     let text_completion_service = Arc::new(TextCompletionService::new(
         repositories.text_completion_repository.clone(),
         repositories.secret_repository.clone(),
@@ -344,6 +361,7 @@ pub(super) async fn build(
         sync_automation_service: sync_services.sync_automation_service,
         data_archive_service,
         database_service,
+        siwc_service,
         update_service,
     })
 }

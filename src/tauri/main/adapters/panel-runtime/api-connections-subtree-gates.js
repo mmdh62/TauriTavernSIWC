@@ -69,6 +69,7 @@ function restoreChildren(host, frag) {
         return;
     }
     host.appendChild(frag);
+    host.dispatchEvent(new CustomEvent('tt:subtree-restored'));
 }
 
 /**

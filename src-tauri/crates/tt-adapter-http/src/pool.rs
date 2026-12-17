@@ -42,6 +42,7 @@ pub enum HttpClientProfile {
     PinnedFile,
     Generation,
     GenerationStream,
+    GenerationStreamNoRedirect,
     ChatCompletionWebSocket,
     ProviderAuthentication,
     ProviderMetadata,
@@ -340,7 +341,9 @@ fn build_profile_client(
             .timeout(GENERATION_NON_STREAM_REQUEST_TIMEOUT),
         // No read limit: a stream may pause between tokens, and a text completion model download
         // answers only when it ends.
-        HttpClientProfile::GenerationStream => builder.connect_timeout(GENERATION_CONNECT_TIMEOUT),
+        HttpClientProfile::GenerationStream | HttpClientProfile::GenerationStreamNoRedirect => {
+            builder.connect_timeout(GENERATION_CONNECT_TIMEOUT)
+        }
         HttpClientProfile::ChatCompletionWebSocket => builder
             .http1_only()
             .connect_timeout(GENERATION_CONNECT_TIMEOUT),
@@ -372,6 +375,7 @@ fn build_profile_client(
         // requested; the other two never follow them. A user endpoint only narrows redirects.
         (
             HttpClientProfile::Download
+            | HttpClientProfile::GenerationStreamNoRedirect
             | HttpClientProfile::ProviderAuthentication
             | HttpClientProfile::Mcp,
             _,

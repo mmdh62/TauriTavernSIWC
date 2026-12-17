@@ -14,6 +14,7 @@ pub mod provider_metadata;
 pub mod range;
 pub mod safe_mode;
 pub mod settings;
+pub mod siwc;
 pub mod sync;
 pub mod sync_automation;
 pub mod window_layout;

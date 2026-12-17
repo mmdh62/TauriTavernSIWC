@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.tauritavernsiwc.client</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>TauriTavernSIWC</name>
+  <summary>The classic SillyTavern, rewritten in Tauri/Rust</summary>
+  <description>
+    <p>TauriTavernSIWC ports the SillyTavern experience to a native Tauri and Rust desktop application while preserving compatibility with the upstream frontend and ecosystem.</p>
+    <p>It provides local data storage, character and chat management, and Chat Completion integrations without requiring a Node.js runtime.</p>
+  </description>
+  <launchable type="desktop-id">TauriTavernSIWC.desktop</launchable>
+  <developer id="org.tauritavernsiwc">
+    <name>TauriTavernSIWC Team</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+</component>

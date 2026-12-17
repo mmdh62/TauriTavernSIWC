@@ -1,5 +1,5 @@
 {
-    "display_name": "TauriTavern Version",
+    "display_name": "TauriTavernSIWC",
     "loading_order": 24,
     "requires": [],
     "optional": [],
@@ -12,6 +12,6 @@
     },
     "author": "Darkatse",
     "version": "1.0.0",
-    "description": "Built-in information panel for TauriTavern metadata, repository, and update channels.",
-    "homePage": "https://github.com/Darkatse/TauriTavern"
+    "description": "Built-in information panel for TauriTavernSIWC metadata, repository, and update channels.",
+    "homePage": ""
 }

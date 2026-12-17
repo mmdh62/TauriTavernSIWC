@@ -21,6 +21,44 @@ pub(super) fn build(payload: Map<String, Value>) -> Result<(String, Value), Appl
     Ok(("/responses".to_string(), upstream_payload))
 }
 
+/// Builds an OpenAI `/v1/responses` payload conforming to the official Sign in with ChatGPT
+/// (SIWC) direct-plan contract:
+/// - `store: false` and `stream: true` are always enforced on the wire;
+/// - all `system` items stay in their assembled `input` positions and boundaries as `developer`
+///   messages rather than being merged into top-level `instructions` (on GPT-6.2, top-level
+///   `instructions` is appended after `input` and excluded from prompt caching; keeping separate
+///   `developer` messages preserves both prompt order and message-boundary cache breakpoints);
+/// - `previous_response_id`, `seed`, and `metadata` are omitted so presets
+///   cannot trigger `subscription_sharing_unsupported_capability`.
+pub(super) fn build_chatgpt_subscription(
+    payload: Map<String, Value>,
+) -> Result<(String, Value), ApplicationError> {
+    let mut request = build_openai_responses_payload(&payload)?;
+    request.insert("store".to_string(), Value::Bool(false));
+    request.insert("stream".to_string(), Value::Bool(true));
+    request.remove("previous_response_id");
+    // Direct-plan requests forbid sampling controls even when reasoning is disabled.
+    request.remove("temperature");
+    request.remove("top_p");
+    request.remove("seed");
+    request.remove("metadata");
+    request.remove("instructions");
+
+    if let Some(Value::Array(items)) = request.get_mut("input") {
+        for item in items.iter_mut() {
+            if item.get("role").and_then(Value::as_str) == Some("system")
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("role".to_string(), Value::String("developer".to_string()));
+            }
+        }
+    }
+
+    request.remove(CHAT_COMPLETION_PROVIDER_STATE_FIELD);
+
+    Ok(("/responses".to_string(), Value::Object(request)))
+}
+
 fn build_openai_responses_payload(
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ApplicationError> {
@@ -1088,5 +1126,49 @@ mod tests {
             output["output"],
             json!([{"type":"input_text","text":"screen"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}])
         );
+    }
+
+    #[test]
+    fn chatgpt_subscription_payload_enforces_siwc_responses_contract() {
+        let payload = json!({
+            "chat_completion_source": "chatgpt_subscription",
+            "model": "gpt-6.2-sol",
+            "stream": false,
+            "previous_response_id": "resp_should_be_stripped",
+            "seed": 42,
+            "messages": [
+                { "role": "system", "content": "You are a tavern narrator." },
+                { "role": "system", "content": "Stay in character." },
+                { "role": "user", "content": "Hello" },
+                { "role": "system", "content": "Mid-chat world info injection" },
+                { "role": "assistant", "content": "Welcome!" },
+                { "role": "user", "content": "Continue." }
+            ]
+        })
+        .as_object()
+        .cloned()
+        .expect("payload must be object");
+
+        let (endpoint, upstream) = super::build_chatgpt_subscription(payload)
+            .expect("chatgpt_subscription build should succeed");
+
+        assert_eq!(endpoint, "/responses");
+        assert_eq!(upstream["store"], json!(false));
+        assert_eq!(upstream["stream"], json!(true));
+        assert!(upstream.get("instructions").is_none());
+        assert!(upstream.get("previous_response_id").is_none());
+        assert!(upstream.get("seed").is_none());
+        assert!(upstream.get("metadata").is_none());
+
+        let input = upstream["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 6);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"], "You are a tavern narrator.");
+        assert_eq!(input[1]["role"], "developer");
+        assert_eq!(input[1]["content"], "Stay in character.");
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[3]["role"], "developer");
+        assert_eq!(input[4]["role"], "assistant");
+        assert_eq!(input[5]["role"], "user");
     }
 }

@@ -22,6 +22,87 @@ pub(super) async fn list_models(
     list_models_with_path(repository, config, provider_name, "/models").await
 }
 
+/// Calls OpenAI `/v1/models` with a ChatGPT Subscription (SIWC) token and normalizes
+/// the returned `models[].slug` catalog into the standard OpenAI `{ "object": "list", "data": [{ "id": ... }] }`
+/// shape consumed by the frontend model selector. Uses bounded, allowlisted error diagnostics
+/// so upstream response bodies can never leak reflected credentials.
+pub(super) async fn list_siwc_models(
+    repository: &HttpChatCompletionRepository,
+    config: &ChatCompletionApiConfig,
+    _provider_name: &str,
+) -> Result<Value, DomainError> {
+    let url = HttpChatCompletionRepository::build_url(&config.base_url, "/models")?;
+    let mut request = ProviderRequest::get_json(url);
+    apply_headers(&mut request, config)?;
+
+    let client = repository.client_for_profile(
+        config,
+        tt_adapter_http::HttpClientProfile::ProviderAuthentication,
+    )?;
+    let response = request
+        .with_client(&client)
+        .send()
+        .await
+        .map_err(tt_adapter_http::upstream::request_failure)?;
+
+    if !response.status().is_success() {
+        return Err(crate::http_siwc_gateway::map_siwc_resource_error_response(
+            "ChatGPT Subscription /v1/models",
+            response,
+        )
+        .await);
+    }
+
+    let endpoint = response.url().clone();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| tt_adapter_http::upstream::body_failure(error, &endpoint))?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        DomainError::InvalidData(
+            "ChatGPT Subscription /v1/models returned invalid JSON".to_string(),
+        )
+    })?;
+    normalize_siwc_models_catalog(raw)
+}
+
+fn normalize_siwc_models_catalog(raw: Value) -> Result<Value, DomainError> {
+    if raw.get("data").and_then(Value::as_array).is_some() {
+        return Ok(raw);
+    }
+    let models = raw.get("models").and_then(Value::as_array).ok_or_else(|| {
+        DomainError::InvalidData(
+            "ChatGPT Subscription /v1/models response contained neither 'models' nor 'data' array"
+                .to_string(),
+        )
+    })?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut data = Vec::with_capacity(models.len());
+    for item in models {
+        let model_id = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = model_id
+            && seen.insert(id.to_string())
+        {
+            data.push(serde_json::json!({
+                "id": id,
+                "object": "model",
+                "owned_by": "openai",
+            }));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "object": "list",
+        "data": data,
+    }))
+}
+
 pub(super) async fn list_models_with_path(
     repository: &HttpChatCompletionRepository,
     config: &ChatCompletionApiConfig,
@@ -814,5 +895,31 @@ mod tests {
             )
             .unwrap();
         assert!(missing_tool_calls.finish().is_err());
+    }
+
+    #[test]
+    fn normalize_siwc_models_catalog_maps_slugs_and_deduplicates() {
+        let raw = json!({
+            "models": [
+                { "slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol" },
+                { "slug": "gpt-6.2-astra" },
+                { "slug": "gpt-6.2-sol" },
+                { "slug": "  " },
+                { "id": "gpt-5.6-terra" }
+            ]
+        });
+
+        let normalized =
+            super::normalize_siwc_models_catalog(raw).expect("siwc models should normalize");
+        assert_eq!(normalized["object"], "list");
+        let ids: Vec<&str> = normalized["data"]
+            .as_array()
+            .expect("data array")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-terra"]);
+
+        assert!(super::normalize_siwc_models_catalog(json!({ "unexpected": [] })).is_err());
     }
 }

@@ -3,6 +3,7 @@ use crate::models::secret::SecretKeys;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatCompletionSource {
     OpenAi,
+    ChatGptSubscription,
     OpenCode,
     OpenRouter,
     Custom,
@@ -31,6 +32,7 @@ pub enum ChatCompletionSource {
 impl ChatCompletionSource {
     pub const ALL: &'static [Self] = &[
         Self::OpenAi,
+        Self::ChatGptSubscription,
         Self::OpenCode,
         Self::OpenRouter,
         Self::Custom,
@@ -59,6 +61,9 @@ impl ChatCompletionSource {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().as_str() {
             "" | "openai" => Some(Self::OpenAi),
+            "chatgpt_subscription" | "chatgpt-subscription" | "chatgpt_siwc" => {
+                Some(Self::ChatGptSubscription)
+            }
             "opencode" => Some(Self::OpenCode),
             "openrouter" | "open-router" => Some(Self::OpenRouter),
             "custom" => Some(Self::Custom),
@@ -91,6 +96,7 @@ impl ChatCompletionSource {
     pub const fn key(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::ChatGptSubscription => "chatgpt_subscription",
             Self::OpenCode => "opencode",
             Self::OpenRouter => "openrouter",
             Self::Custom => "custom",
@@ -120,6 +126,7 @@ impl ChatCompletionSource {
     pub const fn prompt_model_setting_key(self) -> &'static str {
         match self {
             Self::OpenAi => "openai_model",
+            Self::ChatGptSubscription => "chatgpt_subscription_model",
             Self::OpenCode => "opencode_model",
             Self::OpenRouter => "openrouter_model",
             Self::Custom => "custom_model",
@@ -149,6 +156,7 @@ impl ChatCompletionSource {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
+            Self::ChatGptSubscription => "ChatGPT Subscription",
             Self::OpenCode => "OpenCode",
             Self::OpenRouter => "OpenRouter",
             Self::Custom => "Custom OpenAI",
@@ -178,6 +186,7 @@ impl ChatCompletionSource {
     pub const fn secret_key(self) -> &'static str {
         match self {
             Self::OpenAi => SecretKeys::OPENAI,
+            Self::ChatGptSubscription => "",
             Self::OpenCode => SecretKeys::OPENCODE,
             Self::OpenRouter => SecretKeys::OPENROUTER,
             Self::Custom => SecretKeys::CUSTOM,

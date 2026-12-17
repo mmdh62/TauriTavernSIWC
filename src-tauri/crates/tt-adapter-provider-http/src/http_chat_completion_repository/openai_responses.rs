@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
@@ -95,6 +96,7 @@ impl ResponsesWsSessionPool {
 struct ResponsesStreamState {
     created: u64,
     model: String,
+    is_chatgpt_subscription: bool,
     response_id: Option<String>,
     sent_role: bool,
     saw_tool_call: bool,
@@ -203,10 +205,11 @@ impl ResponsesDeltaObserver {
 }
 
 impl ResponsesStreamState {
-    fn new(model: String) -> Self {
+    fn new_for_source(model: String, is_chatgpt_subscription: bool) -> Self {
         Self {
             created: current_unix_timestamp(),
             model,
+            is_chatgpt_subscription,
             response_id: None,
             sent_role: false,
             saw_tool_call: false,
@@ -223,7 +226,9 @@ impl ResponsesStreamState {
             return Ok(());
         }
 
-        if let Some(response) = terminal_response_from_event(event)? {
+        if let Some(response) =
+            terminal_response_from_event_for_source(event, self.is_chatgpt_subscription)?
+        {
             let finish_reason = if self.saw_tool_call {
                 "tool_calls"
             } else {
@@ -379,18 +384,53 @@ pub(super) fn generation_request<'a>(
     endpoint_path: &str,
     payload: &'a Value,
     call: GenerationCall,
+    is_chatgpt_subscription: bool,
 ) -> Result<GenerationRequest<'a>, DomainError> {
-    routed_request(config, endpoint_path, payload, call).map(|(_, request)| request)
+    routed_request(
+        config,
+        endpoint_path,
+        payload,
+        call,
+        is_chatgpt_subscription,
+    )
+    .map(|(_, request)| request)
 }
 
 /// WebSocket descriptions pair upgrade headers with the `response.create` message.
-/// `GenerateStream` always uses HTTP.
+/// `GenerateStream` and ChatGPT Subscription always use HTTP/SSE.
 fn routed_request<'a>(
     config: &ChatCompletionApiConfig,
     endpoint_path: &str,
     payload: &'a Value,
     call: GenerationCall,
+    is_chatgpt_subscription: bool,
 ) -> Result<(Option<String>, GenerationRequest<'a>), DomainError> {
+    if is_chatgpt_subscription {
+        if payload.get(CHAT_COMPLETION_PROVIDER_STATE_FIELD).is_some() {
+            return Err(DomainError::InvalidData(
+                "ChatGPT Subscription does not support provider transport overrides".to_string(),
+            ));
+        }
+        if config.additional_headers.keys().any(|key| {
+            let k = key.trim();
+            k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("accept")
+                || k.eq_ignore_ascii_case("content-type")
+        }) {
+            return Err(DomainError::InvalidData(
+                "ChatGPT Subscription reserves Authorization, Accept, and Content-Type headers"
+                    .to_string(),
+            ));
+        }
+        return Ok((
+            None,
+            GenerationRequest::http(
+                openai::request_head(config, endpoint_path, true)?,
+                http_body(payload)?,
+            ),
+        ));
+    }
+
     let session_id = match call {
         GenerationCall::GenerateStream => None,
         GenerationCall::Generate | GenerationCall::GenerateWithDeltas => {
@@ -418,9 +458,31 @@ pub(super) async fn generate(
     endpoint_path: &str,
     payload: &Value,
     provider_name: &str,
+    is_chatgpt_subscription: bool,
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
-    let (session_id, request) =
-        routed_request(config, endpoint_path, payload, GenerationCall::Generate)?;
+    // OpenAI SIWC direct-plan `/v1/responses` mandates `stream: true` on the wire even
+    // for non-streaming callers (test message, quiet prompt, summaries); collect SSE and
+    // return immediately upon validated `response.completed`.
+    if is_chatgpt_subscription {
+        return generate_with_deltas(
+            repository,
+            config,
+            endpoint_path,
+            payload,
+            provider_name,
+            true,
+            &mut |_| {},
+        )
+        .await;
+    }
+
+    let (session_id, request) = routed_request(
+        config,
+        endpoint_path,
+        payload,
+        GenerationCall::Generate,
+        false,
+    )?;
     if let Some(session_id) = session_id {
         return generate_on_session(repository, config, &session_id, request, None).await;
     }
@@ -440,6 +502,7 @@ pub(super) async fn generate_with_deltas(
     endpoint_path: &str,
     payload: &Value,
     provider_name: &str,
+    is_chatgpt_subscription: bool,
     on_delta: &mut (dyn FnMut(ChatCompletionStreamDelta) + Send),
 ) -> Result<ChatCompletionRepositoryGenerateResponse, DomainError> {
     let (session_id, request) = routed_request(
@@ -447,27 +510,39 @@ pub(super) async fn generate_with_deltas(
         endpoint_path,
         payload,
         GenerationCall::GenerateWithDeltas,
+        is_chatgpt_subscription,
     )?;
     if let Some(session_id) = session_id {
         return generate_on_session(repository, config, &session_id, request, Some(on_delta)).await;
     }
 
-    let response = repository
-        .send_generation(config, request, true, provider_name)
-        .await?;
+    let response = if is_chatgpt_subscription {
+        repository.send_siwc_generation(config, request).await?
+    } else {
+        repository
+            .send_generation(config, request, true, provider_name)
+            .await?
+    };
     let mut observer = ResponsesDeltaObserver::default();
     let mut completed_response = None;
 
-    provider_response::consume_sse_response(provider_name, response, |payload| {
+    provider_response::consume_sse_until_complete(provider_name, response, |payload| {
         if payload == b"[DONE]" {
-            return Ok(());
+            return Ok(ControlFlow::Continue(()));
         }
-        let event = parse_sse_event(payload, OPERATION_GENERATE_STREAM_HTTP)?;
+        let event = parse_sse_event_for_source(
+            payload,
+            OPERATION_GENERATE_STREAM_HTTP,
+            is_chatgpt_subscription,
+        )?;
         observer.handle_event(&event, on_delta)?;
-        if let Some(response) = terminal_response_from_event(&event)? {
+        if let Some(response) =
+            terminal_response_from_event_for_source(&event, is_chatgpt_subscription)?
+        {
             completed_response = Some(response.clone());
+            return Ok(ControlFlow::Break(()));
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     })
     .await?;
 
@@ -479,12 +554,14 @@ pub(super) async fn generate_with_deltas(
     Ok(normalizers::normalize_openai_responses_response(response))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn generate_stream(
     repository: &HttpChatCompletionRepository,
     config: &ChatCompletionApiConfig,
     endpoint_path: &str,
     payload: &Value,
     provider_name: &str,
+    is_chatgpt_subscription: bool,
     sender: GenerationStreamSender,
     cancel: GenerationCancelReceiver,
 ) -> Result<(), DomainError> {
@@ -493,24 +570,33 @@ pub(super) async fn generate_stream(
         endpoint_path,
         payload,
         GenerationCall::GenerateStream,
+        is_chatgpt_subscription,
     )?;
-    let response = repository
-        .send_generation(config, request, true, provider_name)
-        .await?;
+    let response = if is_chatgpt_subscription {
+        repository.send_siwc_generation(config, request).await?
+    } else {
+        repository
+            .send_generation(config, request, true, provider_name)
+            .await?
+    };
 
     let model = payload
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let mut state = ResponsesStreamState::new(model);
+    let mut state = ResponsesStreamState::new_for_source(model, is_chatgpt_subscription);
     let cancelled = cancel.clone();
 
     provider_response::consume_sse_until_cancelled(provider_name, response, cancel, |payload| {
         if payload == b"[DONE]" {
             return Ok(());
         }
-        let event = parse_sse_event(payload, OPERATION_GENERATE_STREAM_HTTP)?;
+        let event = parse_sse_event_for_source(
+            payload,
+            OPERATION_GENERATE_STREAM_HTTP,
+            is_chatgpt_subscription,
+        )?;
         state.handle_event(&sender, &event)
     })
     .await?;
@@ -761,6 +847,13 @@ fn provider_session_id(payload: &Value) -> Result<Option<String>, DomainError> {
 }
 
 fn terminal_response_from_event(event: &Value) -> Result<Option<&Value>, DomainError> {
+    terminal_response_from_event_for_source(event, false)
+}
+
+fn terminal_response_from_event_for_source(
+    event: &Value,
+    is_chatgpt_subscription: bool,
+) -> Result<Option<&Value>, DomainError> {
     let event_type = event
         .get("type")
         .and_then(Value::as_str)
@@ -768,23 +861,65 @@ fn terminal_response_from_event(event: &Value) -> Result<Option<&Value>, DomainE
 
     match event_type {
         "response.completed" | "response.done" => {
+            if is_chatgpt_subscription && event_type != "response.completed" {
+                return Err(DomainError::InternalError(
+                    "ChatGPT Subscription stream ended without response.completed".to_string(),
+                ));
+            }
             let response = event.get("response").ok_or_else(|| {
                 DomainError::InternalError(
                     "OpenAI Responses completion event is missing response".to_string(),
                 )
             })?;
-            validate_terminal_response(response)?;
+            if is_chatgpt_subscription {
+                match response.get("status").and_then(Value::as_str) {
+                    Some("completed") => {}
+                    Some("incomplete") => return Err(safe_siwc_incomplete_error(response)),
+                    Some("failed") => {
+                        return Err(crate::http_siwc_gateway::safe_siwc_sse_failure_error(
+                            &response["error"],
+                        ));
+                    }
+                    _ => {
+                        return Err(DomainError::InternalError(
+                            "ChatGPT Subscription response did not reach status=completed"
+                                .to_string(),
+                        ));
+                    }
+                }
+            } else {
+                validate_terminal_response(response)?;
+            }
             Ok(Some(response))
         }
-        "response.incomplete" => Err(response_incomplete_error(
-            event.get("response").unwrap_or(event),
-        )),
-        "response.failed" => Err(response_failure_error(
-            &event.get("response").unwrap_or(event)["error"],
-        )),
-        "error" => Err(response_failure_error(
-            provider_response::provider_error(event).unwrap_or(event),
-        )),
+        "response.incomplete" => {
+            let target = event.get("response").unwrap_or(event);
+            if is_chatgpt_subscription {
+                Err(safe_siwc_incomplete_error(target))
+            } else {
+                Err(response_incomplete_error(target))
+            }
+        }
+        "response.failed" => {
+            let err_val = &event.get("response").unwrap_or(event)["error"];
+            if is_chatgpt_subscription {
+                Err(crate::http_siwc_gateway::safe_siwc_sse_failure_error(
+                    err_val,
+                ))
+            } else {
+                Err(response_failure_error(err_val))
+            }
+        }
+        "error" => {
+            let err_val = provider_response::provider_error(event).unwrap_or(event);
+            if is_chatgpt_subscription {
+                Err(crate::http_siwc_gateway::safe_siwc_sse_failure_error(
+                    err_val,
+                ))
+            } else {
+                Err(response_failure_error(err_val))
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -811,6 +946,24 @@ fn validate_terminal_response(response: &Value) -> Result<(), DomainError> {
         Some(status) => Err(DomainError::InternalError(format!(
             "OpenAI Responses response did not complete (status: {status})"
         ))),
+    }
+}
+
+fn safe_siwc_incomplete_error(response: &Value) -> DomainError {
+    match response
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str)
+    {
+        Some("max_output_tokens") => DomainError::InvalidData(
+            "model.output_truncated: ChatGPT Subscription response incomplete: max_output_tokens"
+                .to_string(),
+        ),
+        Some("content_filter") => DomainError::InternalError(
+            "ChatGPT Subscription response incomplete: content_filter".to_string(),
+        ),
+        _ => {
+            DomainError::InternalError("ChatGPT Subscription response did not complete".to_string())
+        }
     }
 }
 
@@ -853,7 +1006,19 @@ fn parse_ws_event(payload: &[u8], operation: &str) -> Result<Value, DomainError>
     })
 }
 
-fn parse_sse_event(payload: &[u8], operation: &str) -> Result<Value, DomainError> {
+fn parse_sse_event_for_source(
+    payload: &[u8],
+    operation: &str,
+    is_chatgpt_subscription: bool,
+) -> Result<Value, DomainError> {
+    if is_chatgpt_subscription {
+        return serde_json::from_slice(payload).map_err(|_| {
+            DomainError::InternalError(
+                "model.upstream_invalid_response: ChatGPT Subscription SSE event is not valid JSON"
+                    .to_string(),
+            )
+        });
+    }
     serde_json::from_slice(payload).map_err(|error| {
         log_upstream_body_parse_failure(
             "OpenAI Responses",
@@ -1001,7 +1166,7 @@ mod tests {
     #[test]
     fn responses_stream_emits_each_completed_tool_call_once() {
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let mut state = ResponsesStreamState::new("gpt-5.6".to_string());
+        let mut state = ResponsesStreamState::new_for_source("gpt-5.6".to_string(), false);
 
         state
             .handle_event(
@@ -1151,7 +1316,7 @@ mod tests {
     #[test]
     fn responses_stream_preserves_refusal_text() {
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let mut state = ResponsesStreamState::new("gpt-5.6".to_string());
+        let mut state = ResponsesStreamState::new_for_source("gpt-5.6".to_string(), false);
 
         state
             .handle_event(
@@ -1175,7 +1340,7 @@ mod tests {
 
     #[test]
     fn responses_stream_requires_a_terminal_event_unless_cancelled() {
-        let state = ResponsesStreamState::new("gpt-5.6".to_string());
+        let state = ResponsesStreamState::new_for_source("gpt-5.6".to_string(), false);
 
         assert!(state.ensure_completed(false).is_err());
         state.ensure_completed(true).unwrap();

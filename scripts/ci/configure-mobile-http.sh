@@ -43,12 +43,12 @@ toggle_block() {
 
   [[ -f "${file}" ]] || { echo "Missing file: ${file}" >&2; exit 1; }
   if [[ "${ACTION}" == "enable" ]]; then
-    contains_block "${file}" "${enabled}" && return
+    contains_block "${file}" "${enabled}" && return 0
     replace_once "${file}" "${disabled}" "${enabled}"
-    return
+    return 0
   fi
 
-  contains_block "${file}" "${enabled}" || return
+  contains_block "${file}" "${enabled}" || return 0
   replace_once "${file}" "${enabled}" "${disabled}"
 }
 

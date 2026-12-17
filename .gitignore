@@ -40,3 +40,27 @@ packaging/flatpak/build-identity.env
 # Local upstream checkout (junction/symlink)
 sillytavern-*
 tests/perf/out/
+
+# Local Codex CLI independent review artifacts
+.local-review/
+
+# Local unsigned iOS CI build output
+build/ios/
+
+# Local accounts, signing and mobile builds
+.env
+.env.*
+!.env.example
+secrets.json
+auth.json
+*.ipa
+*.mobileprovision
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pem
+*.key
+*.xcuserstate
+xcuserdata/

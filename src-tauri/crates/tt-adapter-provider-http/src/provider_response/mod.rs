@@ -17,8 +17,8 @@ pub(crate) use body::{
 use context_overflow::context_overflow_error;
 pub(crate) use context_overflow::context_overflow_or;
 pub(crate) use stream::{
-    consume_ndjson_until_cancelled, consume_sse_response, consume_sse_until_cancelled, send_event,
-    stream_sse_response,
+    consume_ndjson_until_cancelled, consume_sse_response, consume_sse_until_cancelled,
+    consume_sse_until_complete, send_event, stream_sse_response,
 };
 
 pub(crate) async fn send_checked(

@@ -56,6 +56,8 @@ pub struct VersionInfo {
     pub git_branch: Option<String>,
     #[serde(rename = "defaultUpdateChannel")]
     pub default_update_channel: UpdateChannel,
+    #[serde(rename = "releaseRepository")]
+    pub release_repository: Option<String>,
 }
 
 #[tauri::command]
@@ -74,6 +76,7 @@ pub fn get_client_version() -> Result<VersionInfo, CommandError> {
         git_branch: crate::product::optional_build_value(crate::product::GIT_BRANCH)
             .map(str::to_string),
         default_update_channel: crate::product::default_update_channel(),
+        release_repository: crate::product::release_repository().map(str::to_owned),
     };
 
     Ok(version_info)

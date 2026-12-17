@@ -135,6 +135,30 @@ impl HttpChatCompletionRepository {
         .await
     }
 
+    async fn send_siwc_generation(
+        &self,
+        config: &ChatCompletionApiConfig,
+        request: GenerationRequest<'_>,
+    ) -> Result<reqwest::Response, DomainError> {
+        let client =
+            self.client_for_profile(config, HttpClientProfile::GenerationStreamNoRedirect)?;
+        let response = request
+            .head
+            .with_client(&client)
+            .json(&request.body)
+            .send()
+            .await
+            .map_err(tt_adapter_http::upstream::request_failure)?;
+        if !response.status().is_success() {
+            return Err(crate::http_siwc_gateway::map_siwc_resource_error_response(
+                "ChatGPT Subscription /v1/responses",
+                response,
+            )
+            .await);
+        }
+        Ok(response)
+    }
+
     fn apply_bearer_auth(request: &mut ProviderRequest, api_key: &str) -> Result<(), DomainError> {
         if api_key.trim().is_empty() {
             Ok(())
@@ -340,6 +364,9 @@ fn provider_api(
             (ChatCompletionSource::OpenAi, "/responses") => {
                 (ProviderApi::OpenAiResponses, "OpenAI Responses")
             }
+            (ChatCompletionSource::ChatGptSubscription, "/responses") => {
+                (ProviderApi::OpenAiResponses, "ChatGPT Subscription")
+            }
             (ChatCompletionSource::Custom, "/responses") => {
                 (ProviderApi::OpenAiResponses, "Custom OpenAI Responses")
             }
@@ -352,6 +379,7 @@ fn provider_api(
             }
             (
                 ChatCompletionSource::OpenAi
+                | ChatCompletionSource::ChatGptSubscription
                 | ChatCompletionSource::OpenRouter
                 | ChatCompletionSource::Custom
                 | ChatCompletionSource::DeepSeek
@@ -421,6 +449,9 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
         let source_name = source.display_name();
 
         match source {
+            ChatCompletionSource::ChatGptSubscription => {
+                openai::list_siwc_models(self, config, source_name).await
+            }
             ChatCompletionSource::OpenAi
             | ChatCompletionSource::OpenCode
             | ChatCompletionSource::OpenRouter
@@ -475,8 +506,15 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
 
         match api {
             ProviderApi::OpenAiResponses => {
-                openai_responses::generate(self, config, endpoint_path, payload, provider_name)
-                    .await
+                openai_responses::generate(
+                    self,
+                    config,
+                    endpoint_path,
+                    payload,
+                    provider_name,
+                    source == ChatCompletionSource::ChatGptSubscription,
+                )
+                .await
             }
             ProviderApi::GeminiInteractions => {
                 gemini_interactions::generate(self, config, endpoint_path, payload, provider_name)
@@ -522,6 +560,7 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
                     endpoint_path,
                     payload,
                     provider_name,
+                    source == ChatCompletionSource::ChatGptSubscription,
                     sender,
                     cancel,
                 )
@@ -599,6 +638,7 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
                     endpoint_path,
                     payload,
                     provider_name,
+                    source == ChatCompletionSource::ChatGptSubscription,
                     on_delta,
                 )
                 .await
@@ -670,9 +710,13 @@ impl ChatCompletionRepository for HttpChatCompletionRepository {
         let stream = call.is_stream();
 
         let request = match api {
-            ProviderApi::OpenAiResponses => {
-                openai_responses::generation_request(config, endpoint_path, payload, call)
-            }
+            ProviderApi::OpenAiResponses => openai_responses::generation_request(
+                config,
+                endpoint_path,
+                payload,
+                call,
+                source == ChatCompletionSource::ChatGptSubscription,
+            ),
             ProviderApi::GeminiInteractions => {
                 gemini_interactions::generation_request(config, endpoint_path, payload, stream)
             }

@@ -94,6 +94,76 @@ test('OpenCode generation carries the current stable chat id', async () => {
     assert.equal(generate.args.dto._tauritavern_stable_chat_id, 'stable-chat');
 });
 
+test('ChatGPT Subscription uses in-memory chat integrity without blocking unsaved chats and skips quiet turns', async () => {
+    globalThis.__TAURITAVERN__ = {
+        api: {
+            chat: {
+                current: {
+                    handle: () => ({
+                        stableId: async () => {
+                            throw new Error('Chat has no stable identity');
+                        },
+                    }),
+                },
+            },
+        },
+    };
+    const calls = [];
+    const router = await createAiRouter(async (command, args) => {
+        calls.push({ command, args });
+        return {};
+    });
+
+    window.SillyTavern = {
+        getContext: () => ({
+            getCurrentChatId: () => 'legacy-chat',
+            chatMetadata: { integrity: 'in-memory-uuid' },
+        }),
+    };
+    await router.handle({
+        method: 'POST',
+        path: '/api/backends/chat-completions/generate',
+        body: { chat_completion_source: 'chatgpt_subscription' },
+    });
+    assert.equal(calls.at(-1).args.dto._tauritavern_stable_chat_id, 'in-memory-uuid');
+    const beforeSwitch = calls.length;
+    for (const stream of [false, true]) {
+        await assert.rejects(router.handle({
+            method: 'POST',
+            path: '/api/backends/chat-completions/generate',
+            body: { stream, chat_completion_source: 'chatgpt_subscription', _tauritavern_stable_chat_id: 'other-chat' },
+        }), { name: 'AbortError' });
+    }
+    assert.ok(!calls.slice(beforeSwitch).some(({ command }) =>
+        command === 'generate_chat_completion' || command === 'start_chat_completion_stream'));
+
+    window.SillyTavern = {
+        getContext: () => ({
+            getCurrentChatId: () => 'unsaved-chat',
+            chatMetadata: {},
+        }),
+    };
+    await router.handle({
+        method: 'POST',
+        path: '/api/backends/chat-completions/generate',
+        body: { chat_completion_source: 'chatgpt_subscription' },
+    });
+    assert.equal(calls.at(-1).args.dto._tauritavern_stable_chat_id, undefined);
+
+    window.SillyTavern = {
+        getContext: () => ({
+            getCurrentChatId: () => 'legacy-chat',
+            chatMetadata: { integrity: 'in-memory-uuid' },
+        }),
+    };
+    await router.handle({
+        method: 'POST',
+        path: '/api/backends/chat-completions/generate',
+        body: { chat_completion_source: 'chatgpt_subscription', type: ' QUIET ' },
+    });
+    assert.equal(calls.at(-1).args.dto._tauritavern_stable_chat_id, undefined);
+});
+
 test('pre-stream cancellation and quiet start failures are handled before returning SSE 200', async () => {
     const cancelledRouter = await createAiRouter(async (command) => {
         if (command === 'get_generation_notification_state') {

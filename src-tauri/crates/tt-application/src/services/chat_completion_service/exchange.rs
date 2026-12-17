@@ -51,6 +51,7 @@ impl ChatCompletionProviderFormat {
         }
 
         Ok(match source {
+            ChatCompletionSource::ChatGptSubscription => Self::OpenAiResponses,
             ChatCompletionSource::OpenAi
                 if payload
                     .get("model")

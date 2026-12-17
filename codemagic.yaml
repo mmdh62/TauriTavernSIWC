@@ -1,0 +1,93 @@
+workflows:
+  ios-sideload-unsigned:
+    name: TauriTavernSIWC (Unsigned Sideloadly IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+
+    environment:
+      xcode: 27.2
+      node: 22.14.0
+      vars:
+        IOS_BUNDLE_IDENTIFIER: "org.tauritavernsiwc.client"
+        TAURITAVERN_IOS_POLICY_PROFILE: "full"
+        ENABLE_IOS_HTTP: "0"
+        CARGO_TERM_COLOR: "always"
+
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $HOME/.local/share/pnpm/store
+        - $CM_BUILD_DIR/src-tauri/target
+        - $HOME/Library/Developer/Xcode/DerivedData/CompilationCache.noindex
+
+    scripts:
+      - name: Verify Xcode 27.2, commit SHA, Node, pnpm, and Rust iOS target
+        script: |
+          set -euo pipefail
+          echo "Commit SHA: $(git rev-parse HEAD)"
+          echo "Branch: ${CM_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
+
+          if [ -d "/Applications/Xcode-27.2.app" ]; then
+            sudo xcode-select -s /Applications/Xcode-27.2.app
+          fi
+          xcode-select -p
+          xcodebuild -version | tee /tmp/xcode-version.txt
+          grep -q "Xcode 27.2" /tmp/xcode-version.txt
+
+          node -v
+          node -e '
+            const [maj, min] = process.versions.node.split(".").map(Number);
+            if (maj < 22 || (maj === 22 && min < 13)) {
+              throw new Error(`Node >= 22.13.0 required, got ${process.versions.node}`);
+            }
+          '
+
+          # Install exact locked pnpm version and expose node + pnpm on Xcode's restricted script PATH
+          npm install -g pnpm@11.22.0
+          mkdir -p "$HOME/.local/share/pnpm"
+          ln -sf "$(command -v pnpm)" "$HOME/.local/share/pnpm/pnpm"
+          ln -sf "$(command -v node)" "$HOME/.local/share/pnpm/node"
+          export PATH="$HOME/.local/share/pnpm:$HOME/.cargo/bin:$PATH"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          rustc --version
+          cargo --version
+          pnpm --version
+
+          # Verify Xcode pre-build script PATH can resolve node, pnpm, and cargo
+          env -i HOME="$HOME" \
+            PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/.local/share/pnpm:/usr/bin:/bin" \
+            sh -c 'command -v node && command -v pnpm && command -v cargo'
+
+      - name: Install JS workspace dependencies and run guardrails
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.local/share/pnpm:$HOME/.cargo/bin:$PATH"
+          pnpm install --frozen-lockfile
+          pnpm run check:platform
+          pnpm run check:logging-boundaries
+          pnpm run check:rust-boundaries
+          node --test tests/ios-sideload-prep.test.mjs
+
+      - name: Run macOS host crate unit tests
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.local/share/pnpm:$HOME/.cargo/bin:$PATH"
+          # Keep independent host tests from competing for the agent contract timeout budget.
+          cargo test --manifest-path src-tauri/Cargo.toml -p tauritavern --lib --no-default-features -- --test-threads=1
+
+      - name: Prepare and build unsigned arm64 release iOS IPA
+        script: bash scripts/ci/build-unsigned-ios.sh
+
+      - name: Strictly verify unsigned IPA before publishing artifact
+        script: bash scripts/ci/verify-unsigned-ipa.sh
+
+    artifacts:
+      - build/ios/TauriTavernSIWC-ios-arm64-unsigned.ipa
+      - build/ios/build-manifest.json

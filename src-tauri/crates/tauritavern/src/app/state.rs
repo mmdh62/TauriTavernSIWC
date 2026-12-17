@@ -38,6 +38,7 @@ use tt_application::services::quick_reply_service::QuickReplyService;
 use tt_application::services::searxng_search_service::SearxngSearchService;
 use tt_application::services::secret_service::SecretService;
 use tt_application::services::settings_service::SettingsService;
+use tt_application::services::siwc_service::SiwcService;
 use tt_application::services::skill_service::SkillService;
 use tt_application::services::sprite_service::SpriteService;
 use tt_application::services::stable_diffusion_service::StableDiffusionService;
@@ -130,6 +131,7 @@ pub(crate) struct AppServices {
     pub(crate) sync_automation_service: Arc<SyncAutomationService>,
     pub(crate) data_archive_service: Arc<DataArchiveService>,
     pub(crate) database_service: Arc<DatabaseService>,
+    pub(crate) siwc_service: Arc<SiwcService>,
     pub(crate) update_service: Arc<UpdateService>,
 }
 
